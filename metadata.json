@@ -1,0 +1,10 @@
+{
+  "name": "Komas Kroma Studio",
+  "description": "Modern local-ready creative studio featuring 1K, 2K, and 4K AI image generation alongside a full-control QR code generator and reader.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

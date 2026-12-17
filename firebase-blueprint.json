@@ -1,0 +1,468 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Workspace user account with Firebase Auth UID, role, and active status.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified Google account email address.",
+          "maxLength": 200
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the workspace user.",
+          "maxLength": 160
+        },
+        "role": {
+          "type": "string",
+          "description": "Assigned RBAC role.",
+          "enum": ["superadmin", "admin", "manager", "staff", "viewer", "guest"]
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the account is enabled."
+        },
+        "lastLogin": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last sign-in."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the account was created."
+        }
+      },
+      "required": ["uid", "email", "name", "role", "active", "lastLogin", "createdAt"]
+    },
+    "WorkspaceSetting": {
+      "title": "WorkspaceSetting",
+      "description": "Named workspace configuration, RBAC/RACI matrix, appearance, report preference (category rules, monthly OPEX, CAPEX items), or remarks document.",
+      "type": "object",
+      "properties": {
+        "updatedBy": {
+          "type": "string",
+          "description": "Email of the user who last updated this setting.",
+          "maxLength": 200
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last update."
+        }
+      },
+      "required": ["updatedBy", "updatedAt"]
+    },
+    "AuditLogEntry": {
+      "title": "AuditLogEntry",
+      "description": "Immutable workspace security and operational audit event.",
+      "type": "object",
+      "properties": {
+        "userUid": {
+          "type": "string",
+          "description": "UID of the actor.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userEmail": {
+          "type": "string",
+          "description": "Email of the actor.",
+          "maxLength": 200
+        },
+        "role": {
+          "type": "string",
+          "description": "Display label of the actor role.",
+          "maxLength": 60
+        },
+        "category": {
+          "type": "string",
+          "description": "Audit category.",
+          "enum": ["AUTH", "RBAC", "CONFIG", "DATA", "EXPORT", "SECURITY"]
+        },
+        "action": {
+          "type": "string",
+          "description": "Short action title.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "status": {
+          "type": "string",
+          "description": "Outcome status.",
+          "enum": ["SUCCESS", "DENIED", "WARNING"]
+        },
+        "detail": {
+          "type": "string",
+          "description": "Detailed description of the event.",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the audit event."
+        }
+      },
+      "required": ["userUid", "userEmail", "role", "category", "action", "status", "detail", "createdAt"]
+    },
+    "ReceiptRecord": {
+      "title": "ReceiptRecord",
+      "description": "Supplier receipt or invoice record with parsed header and line items.",
+      "type": "object",
+      "properties": {
+        "clientId": {
+          "type": "integer",
+          "description": "Client receipt identifier."
+        },
+        "sig": {
+          "type": "string",
+          "description": "Deduplication signature.",
+          "maxLength": 200
+        },
+        "name": {
+          "type": "string",
+          "description": "Source file or receipt label.",
+          "maxLength": 200
+        },
+        "status": {
+          "type": "string",
+          "description": "Extraction status.",
+          "enum": ["queued", "reading", "done", "error"]
+        },
+        "error": {
+          "type": "string",
+          "description": "Error message if extraction failed.",
+          "maxLength": 400
+        },
+        "header": {
+          "type": "object",
+          "description": "Structured receipt header fields."
+        },
+        "items": {
+          "type": "array",
+          "description": "Parsed receipt line items."
+        },
+        "thumb": {
+          "type": "string",
+          "description": "Compact preview thumbnail data URL.",
+          "maxLength": 350000
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "Creator Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": ["clientId", "sig", "name", "status", "error", "header", "items", "thumb", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "BankStatement": {
+      "title": "BankStatement",
+      "description": "Parsed bank statement with metadata, transactions, and validation summary.",
+      "type": "object",
+      "properties": {
+        "sig": {
+          "type": "string",
+          "description": "Statement signature.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "bank": {
+          "type": "string",
+          "description": "Bank identifier.",
+          "maxLength": 80
+        },
+        "name": {
+          "type": "string",
+          "description": "Statement file name.",
+          "maxLength": 200
+        },
+        "createdIso": {
+          "type": "string",
+          "description": "ISO date of statement generation.",
+          "maxLength": 64
+        },
+        "createdSource": {
+          "type": "string",
+          "description": "Parser source label.",
+          "maxLength": 120
+        },
+        "meta": {
+          "type": "object",
+          "description": "Statement account and period metadata."
+        },
+        "txns": {
+          "type": "array",
+          "description": "Parsed bank transaction rows."
+        },
+        "validation": {
+          "type": "object",
+          "description": "Running balance validation report."
+        },
+        "carry": {
+          "type": "object",
+          "description": "Optional carry-forward summary."
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "Creator Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": ["sig", "bank", "name", "createdSource", "meta", "txns", "validation", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "VendingWorkspace": {
+      "title": "VendingWorkspace",
+      "description": "Active vending machine sales, purchase files, SKU mappings, and stock adjustments.",
+      "type": "object",
+      "properties": {
+        "sales": {
+          "type": "array",
+          "description": "Vending machine sale rows."
+        },
+        "filePurchases": {
+          "type": "array",
+          "description": "Uploaded purchase spreadsheet rows."
+        },
+        "mappings": {
+          "type": "object",
+          "description": "Product name to catalog SKU mappings."
+        },
+        "stockEdits": {
+          "type": "object",
+          "description": "Opening stock and physical count adjustments."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Updater Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": ["sales", "filePurchases", "mappings", "stockEdits", "updatedByUid", "updatedAt"]
+    },
+    "CatalogProduct": {
+      "title": "CatalogProduct",
+      "description": "Master product catalog SKU with category, pack size, and aliases.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "description": "Numeric catalog SKU ID."
+        },
+        "name": {
+          "type": "string",
+          "description": "Canonical product name.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "sizeLabel": {
+          "type": "string",
+          "description": "Pack volume or weight label.",
+          "maxLength": 60
+        },
+        "brand": {
+          "type": "string",
+          "description": "Product brand.",
+          "maxLength": 80
+        },
+        "categoryGroup": {
+          "type": "string",
+          "description": "Top-level product category group.",
+          "enum": ["Drink", "Food & Snacks", "Other"]
+        },
+        "subCategory": {
+          "type": "string",
+          "description": "Detailed product sub-category.",
+          "maxLength": 80
+        },
+        "defaultPack": {
+          "type": "integer",
+          "description": "Default units per carton/pack."
+        },
+        "barcode": {
+          "type": "string",
+          "description": "Barcode or SKU code.",
+          "maxLength": 80
+        },
+        "supplierAliases": {
+          "type": "array",
+          "description": "Known supplier receipt descriptions."
+        },
+        "vendingAliases": {
+          "type": "array",
+          "description": "Known vending telemetry product names."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the product is active."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional notes.",
+          "maxLength": 400
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Updater Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": ["id", "name", "sizeLabel", "brand", "categoryGroup", "subCategory", "barcode", "supplierAliases", "vendingAliases", "active", "notes", "updatedByUid", "createdAt", "updatedAt"]
+    },
+    "WorkspaceArchive": {
+      "title": "WorkspaceArchive",
+      "description": "Immutable archived batch snapshot of receipts, bank statements, and vending workspace.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "description": "Numeric archive batch ID."
+        },
+        "label": {
+          "type": "string",
+          "description": "Archive batch label.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "periodStart": {
+          "type": "string",
+          "description": "Earliest YYYY-MM-DD date in batch.",
+          "maxLength": 20
+        },
+        "periodEnd": {
+          "type": "string",
+          "description": "Latest YYYY-MM-DD date in batch.",
+          "maxLength": 20
+        },
+        "receiptsCount": {
+          "type": "integer",
+          "description": "Number of archived receipts."
+        },
+        "statementsCount": {
+          "type": "integer",
+          "description": "Number of archived bank statements."
+        },
+        "salesCount": {
+          "type": "integer",
+          "description": "Number of archived vending sales."
+        },
+        "receipts": {
+          "type": "array",
+          "description": "Archived receipt records."
+        },
+        "statements": {
+          "type": "array",
+          "description": "Archived bank statements."
+        },
+        "vending": {
+          "type": "object",
+          "description": "Archived vending workspace state."
+        },
+        "archivedByUid": {
+          "type": "string",
+          "description": "Actor Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "archivedByEmail": {
+          "type": "string",
+          "description": "Actor email.",
+          "maxLength": 200
+        },
+        "archivedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when archived."
+        }
+      },
+      "required": ["id", "label", "periodStart", "periodEnd", "receiptsCount", "statementsCount", "salesCount", "receipts", "statements", "vending", "archivedByUid", "archivedByEmail", "archivedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profiles keyed by Firebase Auth UID."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/WorkspaceSetting" },
+      "description": "Workspace configuration, RBAC/RACI matrices, branding, report preferences, workspace remarks, and counters."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLogEntry" },
+      "description": "Immutable workspace audit log entries."
+    },
+    "/receipts/{receiptId}": {
+      "schema": { "$ref": "#/entities/ReceiptRecord" },
+      "description": "Active supplier receipt records."
+    },
+    "/statements/{statementId}": {
+      "schema": { "$ref": "#/entities/BankStatement" },
+      "description": "Active parsed bank statements."
+    },
+    "/vending/{workspaceId}": {
+      "schema": { "$ref": "#/entities/VendingWorkspace" },
+      "description": "Active vending sales, SKU mappings, and stock adjustments."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/CatalogProduct" },
+      "description": "Master product catalog SKUs."
+    },
+    "/archives/{archiveId}": {
+      "schema": { "$ref": "#/entities/WorkspaceArchive" },
+      "description": "Immutable archived period batches."
+    }
+  }
+}
+

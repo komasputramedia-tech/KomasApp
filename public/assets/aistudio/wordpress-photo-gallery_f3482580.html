@@ -1,0 +1,568 @@
+<!-- AlbumPress WordPress Gallery Embed -->
+<div id="apg-39zhd0" class="apg-39zhd0-wrap">
+<style>
+  #apg-39zhd0 {
+    box-sizing: border-box;
+    width: 100%;
+    padding: 4px 0;
+    background: transparent;
+    color: #111827;
+    border-radius: 0;
+    font-family: inherit;
+  }
+  #apg-39zhd0 *, #apg-39zhd0 *::before, #apg-39zhd0 *::after {
+    box-sizing: border-box;
+  }
+  .apg-39zhd0-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 18px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid #E5E7EB;
+  }
+  .apg-39zhd0-title {
+    margin: 0 0 4px 0;
+    font-size: clamp(1.25rem, 2.2vw, 1.75rem);
+    line-height: 1.25;
+    font-weight: 600;
+    color: #111827;
+  }
+  .apg-39zhd0-sub {
+    margin: 0 0 6px 0;
+    font-size: 0.95rem;
+    line-height: 1.5;
+    color: #6B7280;
+  }
+  .apg-39zhd0-meta {
+    margin: 0;
+    font-size: 0.875rem;
+    color: #6B7280;
+  }
+  .apg-39zhd0-meta a {
+    color: inherit;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .apg-39zhd0-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 16px;
+    padding: 4px;
+    background: #F4F4F5;
+    border-radius: 10px;
+    width: fit-content;
+    max-width: 100%;
+  }
+  .apg-39zhd0-tab {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: #6B7280;
+    padding: 7px 14px;
+    border-radius: 7px;
+    font-size: 0.8125rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 0.15s ease, color 0.15s ease;
+  }
+  .apg-39zhd0-tab.is-active {
+    background: #FFFFFF;
+    color: #111827;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  }
+  .apg-39zhd0-item {
+    margin: 0;
+    overflow: hidden;
+    border-radius: 6px;
+    background: #F3F4F6;
+    position: relative;
+  }
+  .apg-39zhd0-item.apg-39zhd0-hidden,
+  .apg-39zhd0-item.apg-39zhd0-filtered {
+    display: none !important;
+  }
+  .apg-39zhd0-trigger {
+    display: block;
+    width: 100%;
+    height: 100%;
+    padding: 0;
+    margin: 0;
+    border: 0;
+    background: transparent;
+    cursor: zoom-in;
+  }
+  .apg-39zhd0-item img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .apg-39zhd0-item:hover img {
+    transform: scale(1.025);
+  }
+  .apg-39zhd0-cap {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding: 24px 12px 10px;
+    background: linear-gradient(to top, rgba(0, 0, 0, 0.78), rgba(0, 0, 0, 0.32) 60%, transparent);
+    color: #FFFFFF;
+    font-size: 0.8125rem;
+    line-height: 1.35;
+    pointer-events: none;
+  }
+  .apg-39zhd0-more-wrap {
+    margin-top: 20px;
+    text-align: center;
+  }
+  .apg-39zhd0-more-btn {
+    appearance: none;
+    border: 1px solid #E5E7EB;
+    background: #111827;
+    color: #FFFFFF;
+    padding: 10px 22px;
+    border-radius: 8px;
+    font-size: 0.875rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity 0.15s ease;
+  }
+  .apg-39zhd0-more-btn:hover {
+    opacity: 0.88;
+  }
+  .apg-39zhd0-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-auto-rows: 220px;
+    gap: 16px;
+  }
+  .apg-39zhd0-grid .apg-39zhd0-item {
+    aspect-ratio: auto !important;
+    height: 100%;
+  }
+  .apg-39zhd0-grid .apg-39zhd0-item:first-child {
+    grid-column: span 2;
+    grid-row: span 2;
+  }
+  .apg-39zhd0-grid .apg-39zhd0-item:nth-child(7n) {
+    grid-column: span 2;
+  }
+  @media (max-width: 900px) {
+    .apg-39zhd0-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-auto-rows: 180px;
+    }
+  }
+  @media (max-width: 520px) {
+    .apg-39zhd0-grid {
+      grid-template-columns: 1fr;
+      grid-auto-rows: 220px;
+    }
+    .apg-39zhd0-grid .apg-39zhd0-item:first-child,
+    .apg-39zhd0-grid .apg-39zhd0-item:nth-child(7n) {
+      grid-column: span 1;
+      grid-row: span 1;
+    }
+  }
+  .apg-39zhd0-lb {
+    position: fixed;
+    inset: 0;
+    z-index: 999999;
+    background: rgba(10, 10, 12, 0.94);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 24px 20px 56px;
+  }
+  .apg-39zhd0-lb[hidden] { display: none; }
+  .apg-39zhd0-lb-img {
+    max-width: 90vw;
+    max-height: 80vh;
+    object-fit: contain;
+    border-radius: 6px;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+  }
+  .apg-39zhd0-lb-caption {
+    margin-top: 12px;
+    max-width: 72ch;
+    text-align: center;
+    color: rgba(255, 255, 255, 0.92);
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  .apg-39zhd0-lb-close, .apg-39zhd0-lb-prev, .apg-39zhd0-lb-next {
+    position: fixed;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    background: rgba(17, 24, 39, 0.72);
+    color: #FFFFFF;
+    width: 44px;
+    height: 44px;
+    border-radius: 9999px;
+    font-size: 20px;
+    line-height: 1;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .apg-39zhd0-lb-close { top: 18px; right: 18px; }
+  .apg-39zhd0-lb-prev { left: 18px; top: 50%; transform: translateY(-50%); }
+  .apg-39zhd0-lb-next { right: 18px; top: 50%; transform: translateY(-50%); }
+  .apg-39zhd0-lb-count {
+    position: fixed;
+    bottom: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    color: rgba(255, 255, 255, 0.78);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+  }
+</style>
+  <div class="apg-39zhd0-head">
+    <div>
+      <h2 class="apg-39zhd0-title">Dewan Masjid Putra Nilai — Wedding &amp; Event Hall</h2>
+      <p class="apg-39zhd0-sub">Elegant hall available for wedding receptions, akad nikah, and private events.</p>
+      <p class="apg-39zhd0-meta">38 photos</p>
+    </div>
+  </div>
+  <div class="apg-39zhd0-tabs" role="tablist" aria-label="Gallery categories">
+    <button type="button" class="apg-39zhd0-tab is-active" data-folder="all">Semua (38)</button>
+    <button type="button" class="apg-39zhd0-tab" data-folder="1-Dewan">Dewan (11)</button>
+    <button type="button" class="apg-39zhd0-tab" data-folder="2-Pelamin">Pelamin (7)</button>
+    <button type="button" class="apg-39zhd0-tab" data-folder="3-Pintu-Gerbang">Pintu Gerbang (2)</button>
+    <button type="button" class="apg-39zhd0-tab" data-folder="4-Katering">Katering (4)</button>
+    <button type="button" class="apg-39zhd0-tab" data-folder="5-Majlis">Majlis (14)</button>
+  </div>
+  <div class="apg-39zhd0-grid">
+    <figure class="apg-39zhd0-item" data-folder="2-Pelamin" style="aspect-ratio:1476 / 1066;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="0" data-full="https://lh3.googleusercontent.com/pw/AP1GczPvdLChXZzgZaqyXtOEKIzNq_zEvcg_n4wSHh2P0FIAPOX3oKgjyCy464XV80QoOxWIJ73xrIqHb3hym8uu8a7n3ADpzb4GlBwk-yo1djdfvQeS6cQ=w2048-no" data-caption="Pelamin bertema biru dan merah jambu" aria-label="Open Pelamin bertema biru dan merah jambu">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczPvdLChXZzgZaqyXtOEKIzNq_zEvcg_n4wSHh2P0FIAPOX3oKgjyCy464XV80QoOxWIJ73xrIqHb3hym8uu8a7n3ADpzb4GlBwk-yo1djdfvQeS6cQ=w1200-no" alt="Pelamin bertema biru dan merah jambu" width="1476" height="1066" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Pelamin bertema biru dan merah jambu</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="1-Dewan" style="aspect-ratio:1448 / 1086;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="1" data-full="https://lh3.googleusercontent.com/pw/AP1GczOpsqCds-TU5ikBsqP6Vw4hwCmlGD4zAdmct1xZ_a7IGUHNop-OGKiUcBSQpQSH747jzomrpVrz2jte_6rm_dMRuDE2Wa-qayCoVeHeyOmN4RxmZZM=w2048-no" data-caption="Dewan dengan karpet laluan ke pelamin" aria-label="Open Dewan dengan karpet laluan ke pelamin">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczOpsqCds-TU5ikBsqP6Vw4hwCmlGD4zAdmct1xZ_a7IGUHNop-OGKiUcBSQpQSH747jzomrpVrz2jte_6rm_dMRuDE2Wa-qayCoVeHeyOmN4RxmZZM=w1200-no" alt="Dewan dengan karpet laluan ke pelamin" width="1448" height="1086" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Dewan dengan karpet laluan ke pelamin</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="3-Pintu-Gerbang" style="aspect-ratio:810 / 1080;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="2" data-full="https://lh3.googleusercontent.com/pw/AP1GczPOVv5FR5YJcj8dTgY6zy4upZwoS-tRUbIKY7lBDgwWCGGOSWnY8xCrTCh1U9i4trDrhC9W9DkBuC1Dy3eMQtCd1UFWpmNDzmXXANDGhrnUEeiOZvk=w2048-no" data-caption="Pintu gerbang berhias bunga" aria-label="Open Pintu gerbang berhias bunga">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczPOVv5FR5YJcj8dTgY6zy4upZwoS-tRUbIKY7lBDgwWCGGOSWnY8xCrTCh1U9i4trDrhC9W9DkBuC1Dy3eMQtCd1UFWpmNDzmXXANDGhrnUEeiOZvk=w1200-no" alt="Pintu gerbang berhias bunga" width="810" height="1080" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Pintu gerbang berhias bunga</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="1-Dewan" style="aspect-ratio:810 / 1080;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="3" data-full="https://lh3.googleusercontent.com/pw/AP1GczM-VuzILZnVi9eFuI3RG7Gxzar2fAeqEr8dMJxbqqcBD3tHr7hCnM__9djF7v9xD23dQc72jv74TXZlW5G3kY-PLvWN-RZi9ZooCmRyBWqL7V3xQek=w2048-no" data-caption="Hiasan meja makan berhampiran pelamin" aria-label="Open Hiasan meja makan berhampiran pelamin">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczM-VuzILZnVi9eFuI3RG7Gxzar2fAeqEr8dMJxbqqcBD3tHr7hCnM__9djF7v9xD23dQc72jv74TXZlW5G3kY-PLvWN-RZi9ZooCmRyBWqL7V3xQek=w1200-no" alt="Hiasan meja makan berhampiran pelamin" width="810" height="1080" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Hiasan meja makan berhampiran pelamin</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="1-Dewan" style="aspect-ratio:1600 / 1200;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="4" data-full="https://lh3.googleusercontent.com/pw/AP1GczOujd8PxxsYBYDr13OkqGVY9Yb-C4AuII4wq-673URmB2510FjK61TFZOIXQXhIeBn8M0OxSU6hq85Hom7IjxdknZbVwAOJ5puksGfhYDA4SUwI734=w2048-no" data-caption="Susunan meja bulat menghadap pelamin" aria-label="Open Susunan meja bulat menghadap pelamin">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczOujd8PxxsYBYDr13OkqGVY9Yb-C4AuII4wq-673URmB2510FjK61TFZOIXQXhIeBn8M0OxSU6hq85Hom7IjxdknZbVwAOJ5puksGfhYDA4SUwI734=w1200-no" alt="Susunan meja bulat menghadap pelamin" width="1600" height="1200" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Susunan meja bulat menghadap pelamin</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="4-Katering" style="aspect-ratio:1200 / 1600;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="5" data-full="https://lh3.googleusercontent.com/pw/AP1GczMc688bfs7Pb4yQW7Fgn6_swkbDFyx1jx5lQtT0zYrnk9BTRpaDKOxZ4V-pX39ldfI9zvkkZyD0cyMb2xBDH33umDrIazRjt32_ukKaBjR4uhRXrWA=w2048-no" data-caption="Hidangan bufet dan buah-buahan" aria-label="Open Hidangan bufet dan buah-buahan">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczMc688bfs7Pb4yQW7Fgn6_swkbDFyx1jx5lQtT0zYrnk9BTRpaDKOxZ4V-pX39ldfI9zvkkZyD0cyMb2xBDH33umDrIazRjt32_ukKaBjR4uhRXrWA=w1200-no" alt="Hidangan bufet dan buah-buahan" width="1200" height="1600" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Hidangan bufet dan buah-buahan</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="4-Katering" style="aspect-ratio:1200 / 1600;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="6" data-full="https://lh3.googleusercontent.com/pw/AP1GczPiF-gZcUJzrbgODM-0alg-N0ux11UDcIRt0XiIE-UM_HY5oO-0jAkjoNr-WQSB0XDk_MrPHBkNJBi_m2fXmAj7vaDaYD6OlmIJVacDYFLaX01D6RQ=w2048-no" data-caption="Kek pengantin" aria-label="Open Kek pengantin">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczPiF-gZcUJzrbgODM-0alg-N0ux11UDcIRt0XiIE-UM_HY5oO-0jAkjoNr-WQSB0XDk_MrPHBkNJBi_m2fXmAj7vaDaYD6OlmIJVacDYFLaX01D6RQ=w1200-no" alt="Kek pengantin" width="1200" height="1600" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Kek pengantin</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="2-Pelamin" style="aspect-ratio:1600 / 1200;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="7" data-full="https://lh3.googleusercontent.com/pw/AP1GczP9tmD7sGtrmSgYDCiBj8yYGvkPLSz4ON-7KRZQ4OSYKdHzMwH3vCk98yai4oRrDxqhSxjzk5r4x2J9w5MQUMVoTIuPwmWiHxvVP4yKzdW4eE-jF4w=w2048-no" data-caption="Susunan hantaran di pelamin" aria-label="Open Susunan hantaran di pelamin">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczP9tmD7sGtrmSgYDCiBj8yYGvkPLSz4ON-7KRZQ4OSYKdHzMwH3vCk98yai4oRrDxqhSxjzk5r4x2J9w5MQUMVoTIuPwmWiHxvVP4yKzdW4eE-jF4w=w1200-no" alt="Susunan hantaran di pelamin" width="1600" height="1200" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Susunan hantaran di pelamin</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="3-Pintu-Gerbang" style="aspect-ratio:1448 / 1086;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="8" data-full="https://lh3.googleusercontent.com/pw/AP1GczOlOB8YLl8PqNVh3AAvC2t8mLFvJQ56b_PPbHqNwzyUzP85YqNUAJFB9hSIo6KrbYZEaB4_ueBjMNRDp3MOB_rKkmtAojDe7xnjkrcwV5fEFiXJyQc=w2048-no" data-caption="Pintu gerbang dan laluan pengantin" aria-label="Open Pintu gerbang dan laluan pengantin">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczOlOB8YLl8PqNVh3AAvC2t8mLFvJQ56b_PPbHqNwzyUzP85YqNUAJFB9hSIo6KrbYZEaB4_ueBjMNRDp3MOB_rKkmtAojDe7xnjkrcwV5fEFiXJyQc=w1200-no" alt="Pintu gerbang dan laluan pengantin" width="1448" height="1086" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Pintu gerbang dan laluan pengantin</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="4-Katering" style="aspect-ratio:810 / 1080;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="9" data-full="https://lh3.googleusercontent.com/pw/AP1GczPGorpjE4i5GaXJzcsQ5XGgG19-nMqkUl4VsmgN8a8T-DeOV7RjSPul55YReC8fRkZGPr90Ds4_ZE3bM_9Lqn7I_bo_VrDFBiONIghaIpce7gwdHqA=w2048-no" data-caption="Bufet menu utama" aria-label="Open Bufet menu utama">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczPGorpjE4i5GaXJzcsQ5XGgG19-nMqkUl4VsmgN8a8T-DeOV7RjSPul55YReC8fRkZGPr90Ds4_ZE3bM_9Lqn7I_bo_VrDFBiONIghaIpce7gwdHqA=w1200-no" alt="Bufet menu utama" width="810" height="1080" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Bufet menu utama</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="1-Dewan" style="aspect-ratio:1280 / 960;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="10" data-full="https://lh3.googleusercontent.com/pw/AP1GczMXDigxYh8LT7USahNnePs0BSlS_v7vabYOUrc_qEfxN2e3y8LtV9JM_mniGhzmkdAVKSrJIFIzU7QdiIcg2aYqmfxEMHXF4KqNvQSYwZeVRhIic0A=w2048-no" data-caption="Ruang dewan yang luas untuk tetamu" aria-label="Open Ruang dewan yang luas untuk tetamu">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczMXDigxYh8LT7USahNnePs0BSlS_v7vabYOUrc_qEfxN2e3y8LtV9JM_mniGhzmkdAVKSrJIFIzU7QdiIcg2aYqmfxEMHXF4KqNvQSYwZeVRhIic0A=w1200-no" alt="Ruang dewan yang luas untuk tetamu" width="1280" height="960" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Ruang dewan yang luas untuk tetamu</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="1-Dewan" style="aspect-ratio:1600 / 1200;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="11" data-full="https://lh3.googleusercontent.com/pw/AP1GczP1QzcpOELmz454treaJDKHbXhRyI2YLlqNx5JP94AnyHELF0H1fuFL0KMQvrZYwrcme6AKHL9-B9OzvFWg1PEZVXtzasls1tPSqhdw6JlUf2sxU10=w2048-no" data-caption="Susunan meja dan kerusi bertema kelabu" aria-label="Open Susunan meja dan kerusi bertema kelabu">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczP1QzcpOELmz454treaJDKHbXhRyI2YLlqNx5JP94AnyHELF0H1fuFL0KMQvrZYwrcme6AKHL9-B9OzvFWg1PEZVXtzasls1tPSqhdw6JlUf2sxU10=w1200-no" alt="Susunan meja dan kerusi bertema kelabu" width="1600" height="1200" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Susunan meja dan kerusi bertema kelabu</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="1-Dewan" style="aspect-ratio:1280 / 960;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="12" data-full="https://lh3.googleusercontent.com/pw/AP1GczO3ujTJfVeEGDdhzAOF18ILfxuUWFMl8tZJJ8q0_h3n60vdlBezhGo2QrsBPtYKGK8zxqfJC4Ywr8HHwdr4BeunHHGYjmiRUziLsrkv_Nze21hnweU=w2048-no" data-caption="Susunan meja bertema kuning keemasan" aria-label="Open Susunan meja bertema kuning keemasan">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczO3ujTJfVeEGDdhzAOF18ILfxuUWFMl8tZJJ8q0_h3n60vdlBezhGo2QrsBPtYKGK8zxqfJC4Ywr8HHwdr4BeunHHGYjmiRUziLsrkv_Nze21hnweU=w1200-no" alt="Susunan meja bertema kuning keemasan" width="1280" height="960" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Susunan meja bertema kuning keemasan</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="1-Dewan" style="aspect-ratio:1600 / 1200;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="13" data-full="https://lh3.googleusercontent.com/pw/AP1GczNOYjmtAtiSr6_eHDhxYzjDvpPyhZMWScmc--AnlME-hymrFkYxYWwargFW1kVG4RhR9OtM5VUCpWwTn_d5RHsO8pExccAqFN82x4CsvwLxf-tSJdQ=w2048-no" data-caption="Dewan bertema kuning keemasan" aria-label="Open Dewan bertema kuning keemasan">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczNOYjmtAtiSr6_eHDhxYzjDvpPyhZMWScmc--AnlME-hymrFkYxYWwargFW1kVG4RhR9OtM5VUCpWwTn_d5RHsO8pExccAqFN82x4CsvwLxf-tSJdQ=w1200-no" alt="Dewan bertema kuning keemasan" width="1600" height="1200" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Dewan bertema kuning keemasan</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="1-Dewan" style="aspect-ratio:1600 / 901;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="14" data-full="https://lh3.googleusercontent.com/pw/AP1GczOLxlNK8E7Gk8k8QZdXiDEOy_88doIZWF1sTBKJuF02KFTtEF340vVYMyIWuIT7YGsdsPFjVZoNIXI5Qtbx-OFIaUvPDjYSNaNe437_ASOrR6Qh-7I=w2048-no" data-caption="Laluan pengantin dan meja hidangan" aria-label="Open Laluan pengantin dan meja hidangan">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczOLxlNK8E7Gk8k8QZdXiDEOy_88doIZWF1sTBKJuF02KFTtEF340vVYMyIWuIT7YGsdsPFjVZoNIXI5Qtbx-OFIaUvPDjYSNaNe437_ASOrR6Qh-7I=w1200-no" alt="Laluan pengantin dan meja hidangan" width="1600" height="901" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Laluan pengantin dan meja hidangan</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="1-Dewan" style="aspect-ratio:1600 / 1200;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="15" data-full="https://lh3.googleusercontent.com/pw/AP1GczPhoUGldk8W3_gjQ8xMmeP06feYl1A7tzO0Xq6tp8BigyMCtYONymLxI3C_sESXgwh4EiWAwijjQw-bC2UCiyAUschiNnujCaRfaW_BM-fm11WEJ6c=w2048-no" data-caption="Pandangan dewan ke arah pintu masuk" aria-label="Open Pandangan dewan ke arah pintu masuk">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczPhoUGldk8W3_gjQ8xMmeP06feYl1A7tzO0Xq6tp8BigyMCtYONymLxI3C_sESXgwh4EiWAwijjQw-bC2UCiyAUschiNnujCaRfaW_BM-fm11WEJ6c=w1200-no" alt="Pandangan dewan ke arah pintu masuk" width="1600" height="1200" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Pandangan dewan ke arah pintu masuk</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="1-Dewan" style="aspect-ratio:1600 / 1200;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="16" data-full="https://lh3.googleusercontent.com/pw/AP1GczOnIQVZ3Mii_iq852a2gOr-J8994o-gCrAjiRrIhNi5X8qDNGDLlAtXtDT40PltXPeyhkicDYIQK57GmEB6lXNmg0--U4tbkd3fhjOP9e_JjzxLxhM=w2048-no" data-caption="Siling berlampu dan ruang dewan" aria-label="Open Siling berlampu dan ruang dewan">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczOnIQVZ3Mii_iq852a2gOr-J8994o-gCrAjiRrIhNi5X8qDNGDLlAtXtDT40PltXPeyhkicDYIQK57GmEB6lXNmg0--U4tbkd3fhjOP9e_JjzxLxhM=w1200-no" alt="Siling berlampu dan ruang dewan" width="1600" height="1200" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Siling berlampu dan ruang dewan</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="2-Pelamin" style="aspect-ratio:1448 / 1086;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="17" data-full="https://lh3.googleusercontent.com/pw/AP1GczMS3wMR47uCkDZBl2DAez_0-FZw3eK81sVJ4gOCqk0x1luXTqx16HaW5K_jioNK1UnNC-8GUMGwt6b3nJSIQUh8Kq4X-Xk_gnZrcm1NncD4ufWiui0=w2048-no" data-caption="Pelamin dengan hiasan bunga dan rama-rama" aria-label="Open Pelamin dengan hiasan bunga dan rama-rama">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczMS3wMR47uCkDZBl2DAez_0-FZw3eK81sVJ4gOCqk0x1luXTqx16HaW5K_jioNK1UnNC-8GUMGwt6b3nJSIQUh8Kq4X-Xk_gnZrcm1NncD4ufWiui0=w1200-no" alt="Pelamin dengan hiasan bunga dan rama-rama" width="1448" height="1086" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Pelamin dengan hiasan bunga dan rama-rama</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="2-Pelamin" style="aspect-ratio:810 / 1080;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="18" data-full="https://lh3.googleusercontent.com/pw/AP1GczNvPvn8ZqjQrynebHT8Tu9VOr7GhrB7TPgMDYo2u-QrTPyLnBZ35qeyTGmp8GKUskhwVzutZ6TNEIi63JsKJ1YJZixw8ziN33e-9qp7przyp-e5Z8E=w2048-no" data-caption="Hiasan bunga dan hantaran di pelamin" aria-label="Open Hiasan bunga dan hantaran di pelamin">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczNvPvn8ZqjQrynebHT8Tu9VOr7GhrB7TPgMDYo2u-QrTPyLnBZ35qeyTGmp8GKUskhwVzutZ6TNEIi63JsKJ1YJZixw8ziN33e-9qp7przyp-e5Z8E=w1200-no" alt="Hiasan bunga dan hantaran di pelamin" width="810" height="1080" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Hiasan bunga dan hantaran di pelamin</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="2-Pelamin" style="aspect-ratio:1600 / 1200;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="19" data-full="https://lh3.googleusercontent.com/pw/AP1GczN1EGB-vtBNqORJf__weH_jE6Wi8-jRIaCAX2G1fu4CAlMXJIKNyoJaHmbnVfOtFwLVz3rxsuWJ4kmptT0wqRV-5EjM5MDgsKYTHVWJJywn99Ozihc=w2048-no" data-caption="Hantaran pengantin" aria-label="Open Hantaran pengantin">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczN1EGB-vtBNqORJf__weH_jE6Wi8-jRIaCAX2G1fu4CAlMXJIKNyoJaHmbnVfOtFwLVz3rxsuWJ4kmptT0wqRV-5EjM5MDgsKYTHVWJJywn99Ozihc=w1200-no" alt="Hantaran pengantin" width="1600" height="1200" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Hantaran pengantin</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="2-Pelamin" style="aspect-ratio:1080 / 810;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="20" data-full="https://lh3.googleusercontent.com/pw/AP1GczM0aHAbqeLLiUj0t9hEybntPb7uiiqcrlPix2-9KTzvMdlp_EPBBhu5qiou2CDGBKJXSGQv-p1Af6-YBUoT_AiV_UkBUrcAHcVU5R4qPYN32c_NPyk=w2048-no" data-caption="Gubahan hantaran di hadapan pelamin" aria-label="Open Gubahan hantaran di hadapan pelamin">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczM0aHAbqeLLiUj0t9hEybntPb7uiiqcrlPix2-9KTzvMdlp_EPBBhu5qiou2CDGBKJXSGQv-p1Af6-YBUoT_AiV_UkBUrcAHcVU5R4qPYN32c_NPyk=w1200-no" alt="Gubahan hantaran di hadapan pelamin" width="1080" height="810" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Gubahan hantaran di hadapan pelamin</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="2-Pelamin" style="aspect-ratio:1080 / 810;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="21" data-full="https://lh3.googleusercontent.com/pw/AP1GczMfF9xUz-kUgSSfjZxhFxdZICW40cj55Fn1JVWlcubI6KnsHQGbVBCnPssMuOZKw0cg5PU-1U_10I10zANzZYnD4LkYclNvedoFh2f4fIPq0IJpFMc=w2048-no" data-caption="Hantaran di sisi pelamin" aria-label="Open Hantaran di sisi pelamin">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczMfF9xUz-kUgSSfjZxhFxdZICW40cj55Fn1JVWlcubI6KnsHQGbVBCnPssMuOZKw0cg5PU-1U_10I10zANzZYnD4LkYclNvedoFh2f4fIPq0IJpFMc=w1200-no" alt="Hantaran di sisi pelamin" width="1080" height="810" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Hantaran di sisi pelamin</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="4-Katering" style="aspect-ratio:1200 / 1600;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="22" data-full="https://lh3.googleusercontent.com/pw/AP1GczMH9edQrdMvAHKfJR2gPzVniR1js8xnOcQNMyHcBFjdDgqx5B3luQKgu77iNGDAoW6No0SP85h_iV1ee8nhh3p_rqciG14uBn_nJAgoqy6w28TIWA8=w2048-no" data-caption="Kaunter hidangan dan minuman" aria-label="Open Kaunter hidangan dan minuman">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczMH9edQrdMvAHKfJR2gPzVniR1js8xnOcQNMyHcBFjdDgqx5B3luQKgu77iNGDAoW6No0SP85h_iV1ee8nhh3p_rqciG14uBn_nJAgoqy6w28TIWA8=w1200-no" alt="Kaunter hidangan dan minuman" width="1200" height="1600" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Kaunter hidangan dan minuman</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="5-Majlis" style="aspect-ratio:1200 / 1600;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="23" data-full="https://lh3.googleusercontent.com/pw/AP1GczMVdjIsEOaDwfovokJqdkunbMvVswsprUu9HhSDtk9_QyhvMRP26njwWxKkhspF7TR3s7-InDAqwwAsHrkwTQJ_oxkNlZpzbWpqL0V1s8oW7zgRRDs=w2048-no" data-caption="Pengantin memotong kek" aria-label="Open Pengantin memotong kek">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczMVdjIsEOaDwfovokJqdkunbMvVswsprUu9HhSDtk9_QyhvMRP26njwWxKkhspF7TR3s7-InDAqwwAsHrkwTQJ_oxkNlZpzbWpqL0V1s8oW7zgRRDs=w1200-no" alt="Pengantin memotong kek" width="1200" height="1600" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Pengantin memotong kek</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="5-Majlis" style="aspect-ratio:1600 / 1200;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="24" data-full="https://lh3.googleusercontent.com/pw/AP1GczM27dpB1kB9kezORuF5ExKDv3JUmuLvKNuEnIcj_Ueu4A92slsIf39i53oQ9XqvZ1Zok6Tz68k-WglY6SaHPhiKH8WdhmAvs0WmRDuoowgGlyxC1w8=w2048-no" data-caption="Pengantin di pintu gerbang" aria-label="Open Pengantin di pintu gerbang">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczM27dpB1kB9kezORuF5ExKDv3JUmuLvKNuEnIcj_Ueu4A92slsIf39i53oQ9XqvZ1Zok6Tz68k-WglY6SaHPhiKH8WdhmAvs0WmRDuoowgGlyxC1w8=w1200-no" alt="Pengantin di pintu gerbang" width="1600" height="1200" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Pengantin di pintu gerbang</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="5-Majlis" style="aspect-ratio:1600 / 1200;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="25" data-full="https://lh3.googleusercontent.com/pw/AP1GczPFEPnEOfLwOc736UEDumqS_Og1d_cUxB4UHmV04H-8tJFyIYqz6AZ8whbcpjRhCXKE9O60fzpLf5U8v-dazAZN-n18aDAJcK7aWWb7NVLKDJspdMk=w2048-no" data-caption="Makan beradab pengantin" aria-label="Open Makan beradab pengantin">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczPFEPnEOfLwOc736UEDumqS_Og1d_cUxB4UHmV04H-8tJFyIYqz6AZ8whbcpjRhCXKE9O60fzpLf5U8v-dazAZN-n18aDAJcK7aWWb7NVLKDJspdMk=w1200-no" alt="Makan beradab pengantin" width="1600" height="1200" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Makan beradab pengantin</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="5-Majlis" style="aspect-ratio:810 / 1080;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="26" data-full="https://lh3.googleusercontent.com/pw/AP1GczPrkiIcG85xvgtaIKQzYNd6gMVa823p9bWp3R0hz_eEYrZ9x78KKFK9XX44xR1T6ZcKk99xxZIcfdjPYkvmrYkbzG2EQRrO71i8e5PHyZWcF6dMpNU=w2048-no" data-caption="Majlis akad nikah" aria-label="Open Majlis akad nikah">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczPrkiIcG85xvgtaIKQzYNd6gMVa823p9bWp3R0hz_eEYrZ9x78KKFK9XX44xR1T6ZcKk99xxZIcfdjPYkvmrYkbzG2EQRrO71i8e5PHyZWcF6dMpNU=w1200-no" alt="Majlis akad nikah" width="810" height="1080" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Majlis akad nikah</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="5-Majlis" style="aspect-ratio:810 / 1080;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="27" data-full="https://lh3.googleusercontent.com/pw/AP1GczMmf0q1XswCaj8LyWq_n17brHJFBUq7KxkBnerRRM67P1byMQEmXprXPvoD28aOrYfAWsAew9e_3uJEN9yxf_itNegWUPrsp9WSrwXmoqjI6ETvuKU=w2048-no" data-caption="Upacara akad nikah" aria-label="Open Upacara akad nikah">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczMmf0q1XswCaj8LyWq_n17brHJFBUq7KxkBnerRRM67P1byMQEmXprXPvoD28aOrYfAWsAew9e_3uJEN9yxf_itNegWUPrsp9WSrwXmoqjI6ETvuKU=w1200-no" alt="Upacara akad nikah" width="810" height="1080" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Upacara akad nikah</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="5-Majlis" style="aspect-ratio:1600 / 1200;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="28" data-full="https://lh3.googleusercontent.com/pw/AP1GczMjOuq0Wivdn7knoEUSfEI4Uj9VMPz-tf9mEoN2VWAiPHumHDyW0gQ2G70QJ8-Azu_XRdvVNR5pTyS1veNZkTHSG34qWarEFE-7nMqLeR3ZIjbBzdk=w2048-no" data-caption="Paluan kompang mengiringi majlis" aria-label="Open Paluan kompang mengiringi majlis">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczMjOuq0Wivdn7knoEUSfEI4Uj9VMPz-tf9mEoN2VWAiPHumHDyW0gQ2G70QJ8-Azu_XRdvVNR5pTyS1veNZkTHSG34qWarEFE-7nMqLeR3ZIjbBzdk=w1200-no" alt="Paluan kompang mengiringi majlis" width="1600" height="1200" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Paluan kompang mengiringi majlis</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="5-Majlis" style="aspect-ratio:1600 / 1200;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="29" data-full="https://lh3.googleusercontent.com/pw/AP1GczNWwga3U2cYR6vBVBMMnx4-ejnewkbIyDiLUG5p_WUB7k0XzkEarta-9Izdzm0plQF9anIy2YwlcgM4bKDFul2ee8nFeL94EaSxBOuwyfGvzL5bsvY=w2048-no" data-caption="Persembahan paluan kompang" aria-label="Open Persembahan paluan kompang">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczNWwga3U2cYR6vBVBMMnx4-ejnewkbIyDiLUG5p_WUB7k0XzkEarta-9Izdzm0plQF9anIy2YwlcgM4bKDFul2ee8nFeL94EaSxBOuwyfGvzL5bsvY=w1200-no" alt="Persembahan paluan kompang" width="1600" height="1200" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Persembahan paluan kompang</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="5-Majlis" style="aspect-ratio:1200 / 1600;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="30" data-full="https://lh3.googleusercontent.com/pw/AP1GczOJ1w3faToW4uHUV7BD_uoziXOhDEbh_-agf7yoHwroL8xsbaZrnCZHiH0m7TjbVwI6HJ0x_oJWA2YroQH2oKfGFi7_iU67bFtRBp6uOfq4_Ew4KKQ=w2048-no" data-caption="Sesi bergambar di pelamin" aria-label="Open Sesi bergambar di pelamin">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczOJ1w3faToW4uHUV7BD_uoziXOhDEbh_-agf7yoHwroL8xsbaZrnCZHiH0m7TjbVwI6HJ0x_oJWA2YroQH2oKfGFi7_iU67bFtRBp6uOfq4_Ew4KKQ=w1200-no" alt="Sesi bergambar di pelamin" width="1200" height="1600" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Sesi bergambar di pelamin</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="5-Majlis" style="aspect-ratio:810 / 1080;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="31" data-full="https://lh3.googleusercontent.com/pw/AP1GczNlrFmS4rQ_IRBUa0S1ZXbMWarMWZjhwZJ3TWkOBqwOrSNfeAV3U0C2TrYvYoHADmNoTfrs-ohpDbD4nIGtVDkt0ZKkUOmKmrU1jyn_jvOSXJeJyT4=w2048-no" data-caption="Persiapan hantaran" aria-label="Open Persiapan hantaran">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczNlrFmS4rQ_IRBUa0S1ZXbMWarMWZjhwZJ3TWkOBqwOrSNfeAV3U0C2TrYvYoHADmNoTfrs-ohpDbD4nIGtVDkt0ZKkUOmKmrU1jyn_jvOSXJeJyT4=w1200-no" alt="Persiapan hantaran" width="810" height="1080" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Persiapan hantaran</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="5-Majlis" style="aspect-ratio:1600 / 1200;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="32" data-full="https://lh3.googleusercontent.com/pw/AP1GczNz7N5nWx13vKv7aJ-QsGyi096TkdyH4DeDs4g7LMenTCQZWGNE2AfgPsZ9Qz6Sg0WQ5BPUwhS6fMrJge-dVo6YVOUEE1G1RFmXPTNv2vHCPTkdrh8=w2048-no" data-caption="Tetamu menikmati jamuan" aria-label="Open Tetamu menikmati jamuan">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczNz7N5nWx13vKv7aJ-QsGyi096TkdyH4DeDs4g7LMenTCQZWGNE2AfgPsZ9Qz6Sg0WQ5BPUwhS6fMrJge-dVo6YVOUEE1G1RFmXPTNv2vHCPTkdrh8=w1200-no" alt="Tetamu menikmati jamuan" width="1600" height="1200" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Tetamu menikmati jamuan</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="5-Majlis" style="aspect-ratio:1600 / 1200;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="33" data-full="https://lh3.googleusercontent.com/pw/AP1GczMED2R0ykuEnTcH_gyXPOhu-tiYv_WdxYwfFgVP1Q_1esGAqdAeoVtVEPsctg5Bf3k2dOFZXSybW9waMrqEtk4motxRZmzxVPJGwa40WHiRpFi1pqM=w2048-no" data-caption="Suasana majlis yang meriah" aria-label="Open Suasana majlis yang meriah">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczMED2R0ykuEnTcH_gyXPOhu-tiYv_WdxYwfFgVP1Q_1esGAqdAeoVtVEPsctg5Bf3k2dOFZXSybW9waMrqEtk4motxRZmzxVPJGwa40WHiRpFi1pqM=w1200-no" alt="Suasana majlis yang meriah" width="1600" height="1200" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Suasana majlis yang meriah</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="5-Majlis" style="aspect-ratio:1600 / 1200;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="34" data-full="https://lh3.googleusercontent.com/pw/AP1GczNYZATuj0UM2--Z4xrnhhG4LjtFYdXRS5ppN1KjTAPLuTSpYzg1Qgu9mQO2opC3qIKaqlgZa22r1pJEZo1Q2h2Ki20_G9k_ngpGy59PL20Gq1QD_Q4=w2048-no" data-caption="Tetamu meraikan majlis" aria-label="Open Tetamu meraikan majlis">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczNYZATuj0UM2--Z4xrnhhG4LjtFYdXRS5ppN1KjTAPLuTSpYzg1Qgu9mQO2opC3qIKaqlgZa22r1pJEZo1Q2h2Ki20_G9k_ngpGy59PL20Gq1QD_Q4=w1200-no" alt="Tetamu meraikan majlis" width="1600" height="1200" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Tetamu meraikan majlis</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="5-Majlis" style="aspect-ratio:1600 / 1200;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="35" data-full="https://lh3.googleusercontent.com/pw/AP1GczOWckYP9gG9AJYT9hhOguWc8KvIC0dXXG2EMMSTE9vBsQ14S8mbg1G9U7vK_dZHf8hjOcPsPEnM_ReX2BnzoKharJGfOpt1W1XauX9aO-_5J8GLJqY=w2048-no" data-caption="Kehadiran tetamu di dewan" aria-label="Open Kehadiran tetamu di dewan">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczOWckYP9gG9AJYT9hhOguWc8KvIC0dXXG2EMMSTE9vBsQ14S8mbg1G9U7vK_dZHf8hjOcPsPEnM_ReX2BnzoKharJGfOpt1W1XauX9aO-_5J8GLJqY=w1200-no" alt="Kehadiran tetamu di dewan" width="1600" height="1200" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Kehadiran tetamu di dewan</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="5-Majlis" style="aspect-ratio:1600 / 1200;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="36" data-full="https://lh3.googleusercontent.com/pw/AP1GczPzMgJ5Ptl4OCSWLZaFzMzkMowDrwwrzSYXfoYLNargJmmDVcagqSKkJf_YyWCbL_HjcGr5IzlO7SLJrmOa_7ZVu8ShtfOt8L2kPmLD2Q2YUG1fCIk=w2048-no" data-caption="Suasana majlis di dewan" aria-label="Open Suasana majlis di dewan">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczPzMgJ5Ptl4OCSWLZaFzMzkMowDrwwrzSYXfoYLNargJmmDVcagqSKkJf_YyWCbL_HjcGr5IzlO7SLJrmOa_7ZVu8ShtfOt8L2kPmLD2Q2YUG1fCIk=w1200-no" alt="Suasana majlis di dewan" width="1600" height="1200" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+      <figcaption class="apg-39zhd0-cap">Suasana majlis di dewan</figcaption>
+    </figure>
+    <figure class="apg-39zhd0-item" data-folder="1-Dewan" style="aspect-ratio:941 / 1672;">
+      <button type="button" class="apg-39zhd0-trigger" data-index="37" data-full="https://lh3.googleusercontent.com/pw/AP1GczNN7Z6rGK1_ZefrTk7yyGKOVm9b81OtvCa3QdYolWp4fPCOt9G0rSYN294VbRnVv874ZTP8PtJ9VlUaLqYgtSE4tTdQ4prwstFwYhoXWu9y8sqS4ZQ=w2048-no" data-caption="" aria-label="Open Dewan Masjid Putra Nilai — Wedding &amp; Event Hall - Photo 38">
+        <img src="https://lh3.googleusercontent.com/pw/AP1GczNN7Z6rGK1_ZefrTk7yyGKOVm9b81OtvCa3QdYolWp4fPCOt9G0rSYN294VbRnVv874ZTP8PtJ9VlUaLqYgtSE4tTdQ4prwstFwYhoXWu9y8sqS4ZQ=w1200-no" alt="Dewan Masjid Putra Nilai — Wedding &amp; Event Hall - Photo 38" width="941" height="1672" referrerpolicy="no-referrer" loading="lazy" />
+      </button>
+    </figure>
+  </div>
+</div>
+<script>
+(function () {
+  var root = document.getElementById('apg-39zhd0');
+  if (!root) return;
+
+  var moreBtn = root.querySelector('.apg-39zhd0-more-btn');
+  if (moreBtn) {
+    moreBtn.addEventListener('click', function () {
+      var hidden = root.querySelectorAll('.apg-39zhd0-hidden');
+      for (var i = 0; i < hidden.length; i++) {
+        hidden[i].classList.remove('apg-39zhd0-hidden');
+      }
+      moreBtn.parentNode.removeChild(moreBtn);
+    });
+  }
+
+  var tabs = root.querySelectorAll('.apg-39zhd0-tab');
+  var allItems = root.querySelectorAll('.apg-39zhd0-item');
+  for (var t = 0; t < tabs.length; t++) {
+    tabs[t].addEventListener('click', function () {
+      var folder = this.getAttribute('data-folder');
+      for (var k = 0; k < tabs.length; k++) tabs[k].classList.remove('is-active');
+      this.classList.add('is-active');
+      for (var j = 0; j < allItems.length; j++) {
+        var itemFolder = allItems[j].getAttribute('data-folder');
+        if (folder === 'all' || itemFolder === folder) {
+          allItems[j].classList.remove('apg-39zhd0-filtered');
+        } else {
+          allItems[j].classList.add('apg-39zhd0-filtered');
+        }
+      }
+    });
+  }
+  var triggers = root.querySelectorAll('.apg-39zhd0-trigger');
+  if (!triggers.length) return;
+
+  var lb = document.createElement('div');
+  lb.className = 'apg-39zhd0-lb';
+  lb.hidden = true;
+  lb.innerHTML = '<button type="button" class="apg-39zhd0-lb-close" aria-label="Close">&times;</button>' +
+    '<button type="button" class="apg-39zhd0-lb-prev" aria-label="Previous">&#8592;</button>' +
+    '<img class="apg-39zhd0-lb-img" referrerpolicy="no-referrer" alt="" />' +
+    '<div class="apg-39zhd0-lb-caption"></div>' +
+    '<button type="button" class="apg-39zhd0-lb-next" aria-label="Next">&#8594;</button>' +
+    '<div class="apg-39zhd0-lb-count"></div>';
+  document.body.appendChild(lb);
+
+  var lbImg = lb.querySelector('.apg-39zhd0-lb-img');
+  var lbCap = lb.querySelector('.apg-39zhd0-lb-caption');
+  var lbCount = lb.querySelector('.apg-39zhd0-lb-count');
+  var visibleTriggers = [];
+  var active = 0;
+
+  function refreshVisible() {
+    visibleTriggers = [];
+    for (var i = 0; i < triggers.length; i++) {
+      var fig = triggers[i].closest('.apg-39zhd0-item');
+      if (!fig || !fig.classList.contains('apg-39zhd0-filtered')) {
+        visibleTriggers.push(triggers[i]);
+      }
+    }
+  }
+
+  function show(idx) {
+    if (!visibleTriggers.length) return;
+    active = (idx + visibleTriggers.length) % visibleTriggers.length;
+    var btn = visibleTriggers[active];
+    var cap = btn.getAttribute('data-caption') || '';
+    lbImg.src = btn.getAttribute('data-full');
+    lbImg.alt = cap;
+    lbCap.textContent = cap;
+    lbCap.style.display = cap ? 'block' : 'none';
+    lbCount.textContent = (active + 1) + ' / ' + visibleTriggers.length;
+    lb.hidden = false;
+  }
+
+  for (var i = 0; i < triggers.length; i++) {
+    triggers[i].addEventListener('click', function () {
+      refreshVisible();
+      var pos = visibleTriggers.indexOf(this);
+      show(pos >= 0 ? pos : 0);
+    });
+  }
+
+  lb.querySelector('.apg-39zhd0-lb-close').addEventListener('click', function () { lb.hidden = true; });
+  lb.querySelector('.apg-39zhd0-lb-prev').addEventListener('click', function () { show(active - 1); });
+  lb.querySelector('.apg-39zhd0-lb-next').addEventListener('click', function () { show(active + 1); });
+  lb.addEventListener('click', function (e) { if (e.target === lb) lb.hidden = true; });
+  document.addEventListener('keydown', function (e) {
+    if (lb.hidden) return;
+    if (e.key === 'Escape') lb.hidden = true;
+    if (e.key === 'ArrowLeft') show(active - 1);
+    if (e.key === 'ArrowRight') show(active + 1);
+  });
+})();
+</script>

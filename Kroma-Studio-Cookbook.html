@@ -1,0 +1,551 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kroma Studio — Local PC Setup Cookbook &amp; Launcher Guide</title>
+  <style>
+    :root {
+      --bg: #090b10;
+      --surface: #11151e;
+      --surface-2: #161b26;
+      --border: #232a3b;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --ok: #10b981;
+      --warn: #f59e0b;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .container {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 40px 24px 72px;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding-bottom: 24px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 32px;
+    }
+
+    .brand {
+      font-size: 1.125rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 18px;
+      border-radius: 8px;
+      font-size: 0.875rem;
+      font-weight: 600;
+      text-decoration: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    .btn:hover { background: var(--surface-2); }
+
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    h1 {
+      font-size: clamp(1.75rem, 3.5vw, 2.5rem);
+      line-height: 1.15;
+      letter-spacing: -0.025em;
+      margin: 0 0 12px;
+    }
+
+    .lead {
+      color: var(--muted);
+      font-size: 1rem;
+      max-width: 68ch;
+      margin: 0 0 28px;
+    }
+
+    .status-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 16px 20px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      margin-bottom: 32px;
+    }
+
+    .status-text {
+      font-size: 0.875rem;
+      color: var(--muted);
+    }
+
+    .status-text strong { color: var(--text); }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 20px;
+      margin-bottom: 36px;
+    }
+
+    .card {
+      padding: 22px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+    }
+
+    .card h2 {
+      font-size: 1rem;
+      margin: 0 0 8px;
+    }
+
+    .card p, .card li {
+      font-size: 0.875rem;
+      color: var(--muted);
+      margin: 0;
+    }
+
+    .card ul {
+      padding-left: 18px;
+      margin: 10px 0 0;
+      display: grid;
+      gap: 8px;
+    }
+
+    .steps {
+      display: grid;
+      gap: 18px;
+      margin-bottom: 36px;
+    }
+
+    .step {
+      padding: 22px 24px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+    }
+
+    .step-header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 8px;
+    }
+
+    .step-title {
+      font-size: 1.05rem;
+      font-weight: 600;
+      margin: 0;
+    }
+
+    .step-meta {
+      font-size: 0.75rem;
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    .step p, .step li {
+      margin: 0 0 10px;
+      font-size: 0.9rem;
+      color: var(--muted);
+    }
+
+    .step ul {
+      padding-left: 18px;
+      margin: 8px 0 12px;
+      display: grid;
+      gap: 6px;
+    }
+
+    pre {
+      margin: 0;
+      padding: 14px 16px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: #e2e8f0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.82rem;
+      overflow-x: auto;
+      line-height: 1.5;
+    }
+
+    .code-row {
+      position: relative;
+      margin-top: 8px;
+    }
+
+    .copy-btn {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      padding: 5px 10px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    .copy-btn:hover { background: var(--surface-2); }
+
+    footer {
+      padding-top: 24px;
+      border-top: 1px solid var(--border);
+      font-size: 0.8rem;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">Kroma Studio</div>
+      <div class="actions">
+        <button class="btn" type="button" onclick="downloadBat()">Download launch-kroma-studio.bat</button>
+        <a class="btn btn-primary" href="http://localhost:5001" target="_blank" rel="noopener noreferrer">Open Local App (:5001)</a>
+      </div>
+    </header>
+
+    <h1>Local PC Launch Cookbook</h1>
+    <p class="lead">
+      Everything any Windows, macOS, or Linux user needs to install and run Kroma Studio locally on port 5001. QR Code generation, live webcam scanning, and local history run 100% offline inside your browser.
+    </p>
+
+    <div class="status-bar">
+      <div class="status-text" id="server-status">
+        <strong>Local Server Check:</strong> Checking <code>http://localhost:5001</code>...
+      </div>
+      <button class="btn" type="button" onclick="checkLocalServer()">Re-check Server</button>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h2>What Must Be Installed</h2>
+        <ul>
+          <li><strong>Node.js LTS (v20 or newer):</strong> Includes <code>npm</code> and the local runtime. Download from <a href="https://nodejs.org/" target="_blank" rel="noopener noreferrer" style="color:#60a5fa;">nodejs.org</a>.</li>
+          <li><strong>Modern Web Browser:</strong> Chrome, Edge, Firefox, or Brave (for Canvas, SVG, and Webcam QR scanning).</li>
+          <li><strong>Optional — Gemini API Key:</strong> Needed only for 1K / 2K / 4K AI image generation. QR Generator, QR Reader, and Local Library work with zero API key.</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <h2>What Runs Locally Out of the Box</h2>
+        <ul>
+          <li><strong>QR Code Generator:</strong> Custom modules, finder eyes, gradients, center logos, contrast check, destination captions, PNG &amp; vector SVG export.</li>
+          <li><strong>QR Code Reader:</strong> Live USB/laptop webcam scanner plus drag-and-drop &amp; clipboard decoding with contrast/invert/rotation filters.</li>
+          <li><strong>Image Inspector &amp; Library:</strong> Load local PNG/JPG/WebP photos, export formats, reuse styles, and back up saved items as JSON.</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="steps">
+      <section class="step">
+        <div class="step-header">
+          <h2 class="step-title">01. Install Node.js LTS (One-Time Setup)</h2>
+          <span class="step-meta">~2 minutes</span>
+        </div>
+        <p>
+          Download and run the Windows Installer (.msi) from <strong>nodejs.org</strong> using default settings (keep "Add to PATH" checked). Close and reopen any open terminal windows afterward so Windows picks up Node.js.
+        </p>
+        <div class="code-row">
+          <button class="copy-btn" type="button" onclick="copyCode(this)">Copy</button>
+          <pre>node -v
+npm.cmd -v</pre>
+        </div>
+      </section>
+
+      <section class="step">
+        <div class="step-header">
+          <h2 class="step-title">02. Extract Into Its Own Clean Folder</h2>
+          <span class="step-meta">Important</span>
+        </div>
+        <p>
+          Always extract or clone Kroma Studio into its <strong>own separate, empty folder</strong> (for example <code>C:\Apps\KromaStudio</code>). Do <strong>not</strong> extract it on top of another existing project folder, or the two projects' packages and servers will collide. Make sure <code>launch-kroma-studio.bat</code> sits next to <code>package.json</code> and <code>server.ts</code>.
+        </p>
+      </section>
+
+      <section class="step">
+        <div class="step-header">
+          <h2 class="step-title">03. Double-Click launch-kroma-studio.bat</h2>
+          <span class="step-meta">Automatic Launch</span>
+        </div>
+        <p>
+          Double-click <code>launch-kroma-studio.bat</code> in File Explorer. On first launch it automatically verifies the folder, detects Node.js, installs packages (with automatic <code>--legacy-peer-deps</code> fallback if needed), creates <code>.env</code>, picks a free port (5001 or 5002), and opens your browser. Keep the terminal window open while using the app.
+        </p>
+        <div class="code-row">
+          <button class="copy-btn" type="button" onclick="copyCode(this)">Copy</button>
+          <pre>npm.cmd install
+npm.cmd run dev</pre>
+        </div>
+      </section>
+
+      <section class="step">
+        <div class="step-header">
+          <h2 class="step-title">04. Optional — Configure AI Endpoints &amp; Domain in .env</h2>
+          <span class="step-meta">.env configuration</span>
+        </div>
+        <p>
+          Open the generated <code>.env</code> file in Notepad to add a Gemini key or any fallback AI endpoint (OpenAI-compatible, Hugging Face, or custom HTTP endpoint with automatic quota failover), plus an optional public domain for <code>/r/slug</code> links:
+        </p>
+        <div class="code-row">
+          <button class="copy-btn" type="button" onclick="copyCode(this)">Copy</button>
+          <pre>APP_URL="http://localhost:5001"
+PORT=5001
+# PUBLIC_SHORTLINK_BASE_URL="https://komas.my"
+GEMINI_API_KEY="YOUR_PAID_GEMINI_API_KEY"
+# OPENAI_API_KEY=""
+# OPENAI_BASE_URL="https://api.openai.com/v1"
+# HF_API_TOKEN=""</pre>
+        </div>
+      </section>
+
+      <section class="step">
+        <div class="step-header">
+          <h2 class="step-title">05. Branding, Short Links, Backups &amp; Getting Updates</h2>
+          <span class="step-meta">Settings · Library · Git/ZIP</span>
+        </div>
+        <ul>
+          <li><strong>Settings &amp; Configuration:</strong> Customize App Name, Header Logo, and <code>.ico</code> Favicon; manage editable <strong>Dynamic <code>/r/slug</code></strong> short links (edit target URL/slug, pause, delete, and track total clicks, unique users, and single-visit vs. repeat activity); and export/import full JSON backups.</li>
+          <li><strong>Where Local Data Lives:</strong> Saved QR codes, generated images, scan logs, and branding persist in browser <code>localStorage</code>; dynamic <code>/r/slug</code> links &amp; click analytics persist inside <code>data/short-links.json</code> in your app folder.</li>
+          <li><strong>Updating Your Local Folder:</strong> Push or export updates from AI Studio first, then click <strong>Settings &rarr; Pull Latest Update</strong> (for Git/VS Code folders), run the VS Code update command below, or extract a fresh ZIP over your folder (keeping <code>.env</code> and <code>data/</code>).</li>
+        </ul>
+        <div class="code-row">
+          <button class="copy-btn" type="button" onclick="copyCode(this)">Copy</button>
+          <pre>git pull --ff-only &amp;&amp; npm.cmd install --legacy-peer-deps</pre>
+        </div>
+      </section>
+
+      <section class="step">
+        <div class="step-header">
+          <h2 class="step-title">06. Windows Troubleshooting &amp; Common Fixes</h2>
+          <span class="step-meta">PowerShell · Ports · Camera</span>
+        </div>
+        <ul>
+          <li><strong>PowerShell says <code>npm.ps1 cannot be loaded</code> (scripts disabled):</strong> Use <code>npm.cmd</code> instead of <code>npm</code> in PowerShell, switch to Command Prompt (<code>cmd</code>), or double-click <code>launch-kroma-studio.bat</code>. To permanently enable <code>npm</code> in PowerShell, run <code>Set-ExecutionPolicy -Scope CurrentUser RemoteSigned</code> once.</li>
+          <li><strong>PowerShell says <code>npm is not recognized</code> right after installing Node.js:</strong> Open a brand-new terminal window or reload your Windows PATH in PowerShell using the snippet below.</li>
+          <li><strong>Dependency conflict (<code>ERESOLVE</code>) or <code>tsx is not recognized</code>:</strong> Run <code>npm.cmd install --legacy-peer-deps</code> inside the Kroma Studio folder.</li>
+          <li><strong>Port 5001 already used by another app:</strong> Stop the other app or let <code>launch-kroma-studio.bat</code> switch to port <code>5002</code> automatically.</li>
+          <li><strong>Camera blocked in QR Reader:</strong> Always open via <code>http://localhost:5001</code> (not a raw <code>file://</code> path or plain HTTP LAN IP).</li>
+        </ul>
+        <div class="code-row">
+          <button class="copy-btn" type="button" onclick="copyCode(this)">Copy</button>
+          <pre>$env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
+npm.cmd install --legacy-peer-deps
+npm.cmd run dev</pre>
+        </div>
+      </section>
+    </div>
+
+    <footer>
+      <span>Kroma Studio · Local PC Cookbook</span>
+      <span>Default Address: http://localhost:5001</span>
+    </footer>
+  </div>
+
+  <script>
+    const BAT_CONTENT = `@echo off
+setlocal enabledelayedexpansion
+title Kroma Studio - Local PC Launcher
+cd /d "%~dp0"
+
+echo ============================================================
+echo   Kroma Studio - Local PC Launcher
+echo ============================================================
+echo.
+
+if not exist "package.json" (
+    echo [!] package.json was not found in this folder:
+    echo     %cd%
+    echo.
+    echo Put launch-kroma-studio.bat inside the extracted Kroma Studio folder
+    echo ^(next to package.json and server.ts^), in its own separate folder.
+    pause
+    exit /b 1
+)
+if not exist "server.ts" (
+    echo [!] server.ts was not found in this folder.
+    echo     Make sure you extracted the full Kroma Studio project into a clean folder.
+    pause
+    exit /b 1
+)
+
+where node >nul 2>&1
+if !errorlevel! neq 0 (
+    if exist "%ProgramFiles%\\nodejs\\node.exe" set "PATH=%ProgramFiles%\\nodejs;%PATH%"
+)
+where node >nul 2>&1
+if !errorlevel! neq 0 (
+    if exist "%LocalAppData%\\Programs\\nodejs\\node.exe" set "PATH=%LocalAppData%\\Programs\\nodejs;%PATH%"
+)
+where node >nul 2>&1
+if !errorlevel! neq 0 (
+    echo [!] Node.js is not installed on this PC.
+    echo.
+    echo To run Kroma Studio locally, please install Node.js LTS ^(v20 or newer^):
+    echo   https://nodejs.org/
+    echo.
+    set /p OPEN_NODE="Open the Node.js download page in your browser now? (Y/N): "
+    if /i "!OPEN_NODE!"=="Y" start "" "https://nodejs.org/"
+    echo.
+    echo After installing Node.js, close this window and double-click this file again.
+    pause
+    exit /b 1
+)
+
+for /f "tokens=*" %%v in ('node -v') do set "NODE_VER=%%v"
+echo [OK] Node.js detected: !NODE_VER!
+
+where npm.cmd >nul 2>&1
+if !errorlevel! neq 0 (
+    echo [!] npm.cmd was not found in PATH. Reinstall Node.js LTS from https://nodejs.org/
+    pause
+    exit /b 1
+)
+
+if not exist "node_modules\\.bin\\tsx.cmd" (
+    echo.
+    echo [1/3] Installing required packages ^(first run only, please wait^)...
+    call npm.cmd install
+    if !errorlevel! neq 0 (
+        echo.
+        echo [!] Standard npm install hit a dependency conflict. Retrying with --legacy-peer-deps...
+        call npm.cmd install --legacy-peer-deps
+        if !errorlevel! neq 0 (
+            echo.
+            echo [!] npm install failed. Check your internet connection and try again.
+            pause
+            exit /b 1
+        )
+    )
+) else (
+    echo [OK] Dependencies already installed ^(tsx ready^).
+)
+
+if not exist ".env" (
+    if exist ".env.example" (
+        copy ".env.example" ".env" >nul
+        echo [OK] Created .env file from .env.example.
+        echo      ^(Optional: open .env in Notepad to add GEMINI_API_KEY for 1K/2K/4K AI images.^)
+    )
+)
+
+set "APP_PORT=5001"
+netstat -ano 2>nul | findstr /R /C:":5001 .*LISTENING" >nul 2>&1
+if !errorlevel! equ 0 (
+    echo [!] Port 5001 is already used by another app. Switching to port 5002...
+    set "APP_PORT=5002"
+    netstat -ano 2>nul | findstr /R /C:":5002 .*LISTENING" >nul 2>&1
+    if !errorlevel! equ 0 (
+        echo [!] Port 5002 is also busy. Switching to port 5003...
+        set "APP_PORT=5003"
+    )
+)
+set "PORT=!APP_PORT!"
+
+echo.
+echo [2/3] Launching browser at http://localhost:!APP_PORT! ...
+start "" cmd /c "timeout /t 3 /nobreak >nul && start "" http://localhost:!APP_PORT!"
+
+echo [3/3] Starting Kroma Studio server on port !APP_PORT!...
+echo       Keep this window open while using the app. Press Ctrl+C to stop.
+echo.
+call npm.cmd run dev
+
+if !errorlevel! neq 0 (
+    echo.
+    echo [!] Server stopped with an error. Check the output above for details.
+    pause
+)
+endlocal
+`;
+
+    function downloadBat() {
+      const blob = new Blob([BAT_CONTENT.replace(/\r?\n/g, '\r\n')], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'launch-kroma-studio.bat';
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    function copyCode(btn) {
+      const pre = btn.parentElement.querySelector('pre');
+      if (!pre) return;
+      navigator.clipboard.writeText(pre.textContent || '').then(() => {
+        const orig = btn.textContent;
+        btn.textContent = 'Copied';
+        setTimeout(() => { btn.textContent = orig; }, 1500);
+      });
+    }
+
+    function checkLocalServer() {
+      const el = document.getElementById('server-status');
+      el.innerHTML = '<strong>Local Server Check:</strong> Checking <code>http://localhost:5001</code>...';
+      fetch('http://localhost:5001/api/health', { mode: 'cors' })
+        .then((res) => res.ok ? res.json() : null)
+        .then((data) => {
+          if (data && data.ok) {
+            el.innerHTML = '<strong style="color:#10b981;">Local Server Running:</strong> Kroma Studio is active at <code>http://localhost:5001</code>. Click <strong>Open Local App (:5001)</strong> to start.';
+          } else {
+            throw new Error('Not ready');
+          }
+        })
+        .catch(() => {
+          el.innerHTML = '<strong style="color:#f59e0b;">Not Running Yet:</strong> Double-click <code>launch-kroma-studio.bat</code> in your project folder to start Kroma Studio on port 5001.';
+        });
+    }
+
+    checkLocalServer();
+  </script>
+</body>
+</html>

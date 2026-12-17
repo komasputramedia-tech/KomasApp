@@ -1,0 +1,3234 @@
+﻿
+===== FILE: src/components/ReportsTab.tsx =====
+import React, { useMemo, useRef, useState } from 'react';
+import { Archive, BarChart3, Calendar, Database, Download, FileText, RotateCcw, Trash2 } from 'lucide-react';
+import type {
+  BankStatementResult,
+  CatalogProduct,
+  ProductCategoryGroup,
+  ProductSubCategory,
+  PurchaseLine,
+  ReceiptRecord,
+  ReportVendingPrefs,
+  VendingSaleRow,
+  VendingWorkspaceData,
+  WorkspaceArchiveRecord,
+} from '../types/app';
+import {
+  buildXlsx,
+  fmtMoney,
+  round2,
+  triggerDownload,
+  type ExcelSheetSpec,
+  type SheetCell,
+} from '../services/storage';
+import {
+  classifyReportProductWithCatalog,
+  computeReportVendingAnalytics,
+  sumCapexItems,
+  sumMonthlyExpense,
+} from '../services/reportKpiLogic';
+import {
+  buildCatalogIndex,
+  formatCatalogProductLabel,
+  matchCatalogProductForVendingName,
+  mergeStockEditsForAllScope,
+} from '../services/stockCore';
+import {
+  buildAndDownloadReportPdf,
+  buildScreenCaptureReportPdf,
+  type PdfPageMode,
+  type PdfRenderMode,
+} from '../services/reportPdfExport';
+import {
+  ReportCategoryHero,
+  type HeroChartType,
+  type HeroMetricFocus,
+} from './ReportCategoryHero';
+import {
+  ReportVendingAnalyticsSection,
+  type DrillView,
+  type TimeChartMode,
+} from './ReportVendingAnalyticsSection';
+import {
+  CategoryOverridesModal,
+  MonthlyExpensesModal,
+} from './ReportVendingModals';
+import {
+  SortTh,
+  cmpNum,
+  cmpText,
+  sortByState,
+  toggleSortState,
+  type SortState,
+} from './TableSort';
+
+interface ReportsTabProps {
+  receipts: ReceiptRecord[];
+  statements: BankStatementResult[];
+  vendingData: VendingWorkspaceData;
+  products?: CatalogProduct[];
+  archives: WorkspaceArchiveRecord[];
+  reportPrefs: ReportVendingPrefs;
+  currency: string;
+  canEdit: boolean;
+  canDelete: boolean;
+  canExport: boolean;
+  onGuardExport: () => boolean;
+  onUpdateReportPrefs: (nextPrefs: ReportVendingPrefs, detail: string) => Promise<void>;
+  onArchiveWorkspace: (
+    label: string,
+    resetActive: boolean,
+    carryForwardStock?: boolean,
+  ) => Promise<void>;
+  onDeleteArchive: (id: number, label: string) => Promise<void>;
+  onLogExport: (action: string, detail: string) => void;
+}
+
+type ScopeMode = 'all' | 'active' | 'archived';
+type PeriodMode = 'all' | 'month' | 'range';
+type DetailView = 'receipts' | 'bank' | 'sales' | 'batches';
+
+interface CombinedReceipt {
+  batch: string;
+  id: number;
+  date: string;
+  supplier: string;
+  receiptNo: string;
+  total: number;
+  status: string;
+  name: string;
+}
+
+interface CombinedBankTxn {
+  batch: string;
+  statement: string;
+  dateIso: string;
+  description: string;
+  category: string;
+  isQR?: boolean;
+  debit: number;
+  credit: number;
+  balance: number;
+}
+
+interface CombinedSale {
+  batch: string;
+  dateIso: string;
+  hour: number;
+  dow: number;
+  machine: string;
+  product: string;
+  qty: number;
+  sales: number;
+  machineCost: number;
+  payment: string;
+  status: string;
+  refunded: boolean;
+}
+
+function toIsoDate(val: Date | string | null | undefined): string {
+  if (!val) return '';
+  if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}/.test(val)) {
+    return val.slice(0, 10);
+  }
+  const d = new Date(val);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toISOString().slice(0, 10);
+}
+
+function formatMonthTitle(ym: string): string {
+  if (!/^\d{4}-\d{2}$/.test(ym)) return ym;
+  const [y, m] = ym.split('-').map(Number);
+  if (!y || !m) return ym;
+  return new Date(Date.UTC(y, m - 1, 15)).toLocaleDateString('en-US', {
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+}
+
+export const ReportsTab: React.FC<ReportsTabProps> = ({
+  receipts,
+  statements,
+  vendingData,
+  products = [],
+  archives,
+  reportPrefs,
+  currency,
+  canEdit,
+  canDelete,
+  canExport,
+  onGuardExport,
+  onUpdateReportPrefs,
+  onArchiveWorkspace,
+  onDeleteArchive,
+  onLogExport,
+}) => {
+  const [scope, setScope] = useState<ScopeMode>('all');
+  const [archiveIdFilter, setArchiveIdFilter] = useState<string>('all');
+  const [periodMode, setPeriodMode] = useState<PeriodMode>('all');
+  const [monthVal, setMonthVal] = useState<string>(() => new Date().toISOString().slice(0, 7));
+  const [fromDate, setFromDate] = useState<string>('');
+  const [toDate, setToDate] = useState<string>('');
+  const [detailView, setDetailView] = useState<DetailView>('receipts');
+
+  const [batchLabel, setBatchLabel] = useState('');
+  const [carryForwardStock, setCarryForwardStock] = useState(true);
+  const [archiving, setArchiving] = useState(false);
+  const [resetArmed, setResetArmed] = useState(false);
+  const [deleteArchiveArmedId, setDeleteArchiveArmedId] = useState<number | null>(null);
+  const [statusMsg, setStatusMsg] = useState('');
+  const reportSectionRef = useRef<HTMLElement | null>(null);
+  const [machineFilter, setMachineFilter] = useState<string>('all');
+  const [pdfRenderMode, setPdfRenderMode] = useState<PdfRenderMode>('selected');
+  const [pdfPageMode, setPdfPageMode] = useState<PdfPageMode>('auto');
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [showCategoryModal, setShowCategoryModal] = useState(false);
+  const [showExpenseModal, setShowExpenseModal] = useState(false);
+  const [expenseModalTab, setExpenseModalTab] = useState<'opex' | 'capex'>('opex');
+
+  const [heroChartType, setHeroChartType] = useState<HeroChartType>('bar');
+  const [heroMetricFocus, setHeroMetricFocus] = useState<HeroMetricFocus>('profit');
+  const [heroGroupScope, setHeroGroupScope] = useState<'all' | ProductCategoryGroup>('all');
+  const [analyticsGroupFilter, setAnalyticsGroupFilter] = useState<'all' | ProductCategoryGroup>('all');
+  const [analyticsSubFilter, setAnalyticsSubFilter] = useState<ProductSubCategory | 'all'>('all');
+  const [analyticsSearch, setAnalyticsSearch] = useState('');
+  const [analyticsDrillView, setAnalyticsDrillView] = useState<DrillView>('products');
+  const [timeChartMode, setTimeChartMode] = useState<TimeChartMode>('hour');
+
+  const [monthlySort, setMonthlySort] = useState<
+    SortState<
+      'month' | 'receipts' | 'purchases' | 'inflow' | 'outflow' | 'bankNet' | 'units' | 'sales' | 'opex' | 'capex' | 'net'
+    > | null
+  >(null);
+  const [recSort, setRecSort] = useState<
+    SortState<'date' | 'batch' | 'supplier' | 'receiptNo' | 'name' | 'total'> | null
+  >(null);
+  const [bankSort, setBankSort] = useState<
+    SortState<'date' | 'batch' | 'category' | 'desc' | 'debit' | 'credit' | 'balance'> | null
+  >(null);
+  const [salesSort, setSalesSort] = useState<
+    SortState<'date' | 'batch' | 'machine' | 'product' | 'qty' | 'sales' | 'payment' | 'status'> | null
+  >(null);
+  const [batchSort, setBatchSort] = useState<
+    SortState<'label' | 'period' | 'receipts' | 'statements' | 'sales' | 'by' | 'at'> | null
+  >(null);
+
+  const activeTotalCount =
+    receipts.length + statements.length + (vendingData.sales?.length || 0);
+
+  // Combine selected scope records
+  const scopedData = useMemo(() => {
+    const outReceipts: CombinedReceipt[] = [];
+    const outBank: CombinedBankTxn[] = [];
+    const outSales: CombinedSale[] = [];
+    const rawReceipts: Array<Omit<ReceiptRecord, 'blobs' | 'full'>> = [];
+    const rawFilePurchases: PurchaseLine[] = [];
+    const rawSales: VendingSaleRow[] = [];
+    const mergedMappings: Record<string, string> = {};
+
+    const pushBatch = (
+      batchName: string,
+      recList: Array<Omit<ReceiptRecord, 'blobs' | 'full'>>,
+      stmtList: BankStatementResult[],
+      vend: VendingWorkspaceData,
+    ) => {
+      recList.forEach((r) => {
+        if (r.status === 'reading' || r.status === 'queued') return;
+        rawReceipts.push(r);
+        outReceipts.push({
+          batch: batchName,
+          id: r.id,
+          date: r.d?.date || '',
+          supplier: r.d?.supplier || r.name || '(Unknown supplier)',
+          receiptNo: r.d?.receiptNo || '',
+          total: r.d?.total || 0,
+          status: r.status,
+          name: r.name,
+        });
+      });
+
+      stmtList.forEach((s) => {
+        (s.txns || []).forEach((t) => {
+          outBank.push({
+            batch: batchName,
+            statement: s.name,
+            dateIso: toIsoDate(t.date),
+            description: `${t.mnemonic || ''} ${(t.details || []).join(' ')}`.trim(),
+            category: t.category || '',
+            isQR: Boolean(t.isQR),
+            debit: t.debit || 0,
+            credit: t.credit || 0,
+            balance: t.balance || 0,
+          });
+        });
+      });
+
+      (vend?.filePurchases || []).forEach((fp) => rawFilePurchases.push(fp));
+      Object.assign(mergedMappings, vend?.mappings || {});
+
+      (vend?.sales || []).forEach((s) => {
+        rawSales.push(s);
+        outSales.push({
+          batch: batchName,
+          dateIso: s.dateIso || '',
+          hour: typeof s.hour === 'number' ? s.hour : 12,
+          dow: typeof s.dow === 'number' ? s.dow : 0,
+          machine: s.machine || '',
+          product: s.productClean || s.productRaw || '',
+          qty: s.qty || 0,
+          sales: s.sales || 0,
+          machineCost: s.machineCost || 0,
+          payment: s.payment || '',
+          status: s.status || '',
+          refunded: Boolean(s.refunded),
+        });
+      });
+    };
+
+    const selectedArchives =
+      scope === 'all' || scope === 'archived'
+        ? archives
+            .slice()
+            .reverse()
+            .filter(
+              (a) =>
+                !(
+                  scope === 'archived' &&
+                  archiveIdFilter !== 'all' &&
+                  String(a.id) !== archiveIdFilter
+                ),
+            )
+        : [];
+
+    selectedArchives.forEach((a) => {
+      pushBatch(a.label, a.receipts || [], a.statements || [], a.vending);
+    });
+
+    if (scope === 'all' || scope === 'active') {
+      pushBatch('Active workspace', receipts, statements, vendingData);
+    }
+
+    const finalStockEdits =
+      scope === 'active'
+        ? { ...(vendingData?.stockEdits || {}) }
+        : scope === 'archived' && archiveIdFilter !== 'all' && selectedArchives.length === 1
+          ? { ...(selectedArchives[0].vending?.stockEdits || {}) }
+          : mergeStockEditsForAllScope(
+              selectedArchives.map((a) => a.vending?.stockEdits),
+              scope === 'all' ? vendingData?.stockEdits : undefined,
+            );
+
+    return {
+      receipts: outReceipts,
+      bank: outBank,
+      sales: outSales,
+      rawReceipts,
+      rawFilePurchases,
+      rawSales,
+      mergedMappings,
+      mergedStockEdits: finalStockEdits,
+    };
+  }, [scope, archiveIdFilter, receipts, statements, vendingData, archives]);
+
+  const availableMonths = useMemo(() => {
+    const months = new Set<string>();
+    scopedData.receipts.forEach((r) => {
+      if (/^\d{4}-\d{2}/.test(r.date)) months.add(r.date.slice(0, 7));
+    });
+    scopedData.bank.forEach((b) => {
+      if (/^\d{4}-\d{2}/.test(b.dateIso)) months.add(b.dateIso.slice(0, 7));
+    });
+    scopedData.sales.forEach((s) => {
+      if (/^\d{4}-\d{2}/.test(s.dateIso)) months.add(s.dateIso.slice(0, 7));
+    });
+    Object.keys(reportPrefs.monthlyExpenses || {}).forEach((m) => {
+      if (/^\d{4}-\d{2}$/.test(m)) months.add(m);
+    });
+    (reportPrefs.capexItems || []).forEach((c) => {
+      if (/^\d{4}-\d{2}$/.test(c.month)) months.add(c.month);
+    });
+    return [...months].sort().reverse();
+  }, [scopedData, reportPrefs.monthlyExpenses, reportPrefs.capexItems]);
+
+  const matchesPeriod = (dateIso: string): boolean => {
+    if (periodMode === 'all') return true;
+    if (!dateIso) return false;
+    if (periodMode === 'month') {
+      return monthVal ? dateIso.startsWith(monthVal) : true;
+    }
+    if (fromDate && dateIso < fromDate) return false;
+    if (toDate && dateIso > toDate) return false;
+    return true;
+  };
+
+  const filtered = useMemo(() => {
+    const rec = scopedData.receipts
+      .filter((r) => matchesPeriod(r.date))
+      .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+    const bank = scopedData.bank
+      .filter((b) => matchesPeriod(b.dateIso))
+      .sort((a, b) => (b.dateIso || '').localeCompare(a.dateIso || ''));
+    const sales = scopedData.sales
+      .filter((s) => matchesPeriod(s.dateIso))
+      .sort((a, b) => (b.dateIso || '').localeCompare(a.dateIso || ''));
+    return { receipts: rec, bank, sales };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scopedData, periodMode, monthVal, fromDate, toDate]);
+
+  const totals = useMemo(() => {
+    const receiptsTotal = round2(filtered.receipts.reduce((a, r) => a + (r.total || 0), 0));
+    const bankCredit = round2(filtered.bank.reduce((a, b) => a + (b.credit || 0), 0));
+    const bankDebit = round2(filtered.bank.reduce((a, b) => a + (b.debit || 0), 0));
+    const validSales = filtered.sales.filter((s) => !s.refunded);
+    const salesTotal = round2(validSales.reduce((a, s) => a + (s.sales || 0), 0));
+    const salesUnits = validSales.reduce((a, s) => a + (s.qty || 0), 0);
+    return {
+      receiptsCount: filtered.receipts.length,
+      receiptsTotal,
+      bankCount: filtered.bank.length,
+      bankCredit,
+      bankDebit,
+      bankNet: round2(bankCredit - bankDebit),
+      salesCount: validSales.length,
+      salesUnits,
+      salesTotal,
+      netOperating: round2(salesTotal - receiptsTotal),
+    };
+  }, [filtered]);
+
+  const machineList = useMemo(() => {
+    const set = new Set<string>();
+    filtered.sales.forEach((s) => {
+      const m = (s.machine || 'Main machine').trim() || 'Main machine';
+      set.add(m);
+    });
+    return [...set].sort((a, b) => a.localeCompare(b));
+  }, [filtered.sales]);
+
+  const activeMachineFilter =
+    machineFilter !== 'all' && machineList.includes(machineFilter) ? machineFilter : 'all';
+
+  const catalogIndex = useMemo(
+    () => (products.length ? buildCatalogIndex(products) : null),
+    [products],
+  );
+
+  const vendingAnalytics = useMemo(() => {
+    const machineScopedSales =
+      activeMachineFilter === 'all'
+        ? filtered.sales
+        : filtered.sales.filter(
+            (s) => ((s.machine || 'Main machine').trim() || 'Main machine') === activeMachineFilter,
+          );
+    const explicitMonths =
+      periodMode === 'month' && /^\d{4}-\d{2}$/.test(monthVal) ? [monthVal] : undefined;
+    const capexPeriod =
+      periodMode === 'month'
+        ? ({ mode: 'month', month: monthVal } as const)
+        : periodMode === 'range'
+          ? ({
+              mode: 'range',
+              fromMonth: fromDate ? fromDate.slice(0, 7) : undefined,
+              toMonth: toDate ? toDate.slice(0, 7) : undefined,
+            } as const)
+          : ({ mode: 'all' } as const);
+
+    return computeReportVendingAnalytics({
+      filteredSales: machineScopedSales,
+      filteredBank: filtered.bank,
+      scopedReceipts: scopedData.rawReceipts,
+      scopedFilePurchases: scopedData.rawFilePurchases,
+      scopedAllSales: scopedData.rawSales,
+      scopedMappings: scopedData.mergedMappings,
+      scopedStockEdits: scopedData.mergedStockEdits,
+      reportPrefs,
+      catalogProducts: products,
+      explicitMonthKeys: explicitMonths,
+      machineFilter: activeMachineFilter,
+      capexPeriod,
+    });
+  }, [
+    filtered.sales,
+    filtered.bank,
+    activeMachineFilter,
+    periodMode,
+    monthVal,
+    fromDate,
+    toDate,
+    scopedData,
+    reportPrefs,
+    products,
+  ]);
+
+  // Monthly breakdown across scoped data + OPEX + CAPEX
+  const monthlySummary = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        month: string;
+        receiptCount: number;
+        receiptsTotal: number;
+        bankCredits: number;
+        bankDebits: number;
+        salesTotal: number;
+        salesUnits: number;
+        opex: number;
+        capex: number;
+      }
+    >();
+    const ensure = (m: string) => {
+      const key = m || '(No date)';
+      let row = map.get(key);
+      if (!row) {
+        row = {
+          month: key,
+          receiptCount: 0,
+          receiptsTotal: 0,
+          bankCredits: 0,
+          bankDebits: 0,
+          salesTotal: 0,
+          salesUnits: 0,
+          opex: 0,
+          capex: 0,
+        };
+        map.set(key, row);
+      }
+      return row;
+    };
+    scopedData.receipts.forEach((r) => {
+      const m = /^\d{4}-\d{2}/.test(r.date) ? r.date.slice(0, 7) : '(No date)';
+      const row = ensure(m);
+      row.receiptCount += 1;
+      row.receiptsTotal = round2(row.receiptsTotal + (r.total || 0));
+    });
+    scopedData.bank.forEach((b) => {
+      const m = /^\d{4}-\d{2}/.test(b.dateIso) ? b.dateIso.slice(0, 7) : '(No date)';
+      const row = ensure(m);
+      row.bankCredits = round2(row.bankCredits + (b.credit || 0));
+      row.bankDebits = round2(row.bankDebits + (b.debit || 0));
+    });
+    scopedData.sales.forEach((s) => {
+      if (s.refunded) return;
+      const m = /^\d{4}-\d{2}/.test(s.dateIso) ? s.dateIso.slice(0, 7) : '(No date)';
+      const row = ensure(m);
+      row.salesTotal = round2(row.salesTotal + (s.sales || 0));
+      row.salesUnits += s.qty || 0;
+    });
+    Object.entries(reportPrefs.monthlyExpenses || {}).forEach(([mk, exp]) => {
+      if (!/^\d{4}-\d{2}$/.test(mk)) return;
+      const tot = sumMonthlyExpense(exp);
+      if (tot > 0 || map.has(mk)) {
+        const row = ensure(mk);
+        row.opex = tot;
+      }
+    });
+    (reportPrefs.capexItems || []).forEach((item) => {
+      if (!/^\d{4}-\d{2}$/.test(item.month)) return;
+      if (activeMachineFilter !== 'all' && item.machine !== activeMachineFilter) return;
+      if (item.amount > 0) {
+        const row = ensure(item.month);
+        row.capex = round2(row.capex + item.amount);
+      }
+    });
+    return [...map.values()].sort((a, b) => b.month.localeCompare(a.month));
+  }, [scopedData, reportPrefs.monthlyExpenses, reportPrefs.capexItems, activeMachineFilter]);
+
+  const sortedMonthly = useMemo(
+    () =>
+      sortByState(monthlySummary, monthlySort, {
+        month: (a, b) => cmpText(a.month, b.month),
+        receipts: (a, b) => cmpNum(a.receiptCount, b.receiptCount),
+        purchases: (a, b) => cmpNum(a.receiptsTotal, b.receiptsTotal),
+        inflow: (a, b) => cmpNum(a.bankCredits, b.bankCredits),
+        outflow: (a, b) => cmpNum(a.bankDebits, b.bankDebits),
+        bankNet: (a, b) => cmpNum(a.bankCredits - a.bankDebits, b.bankCredits - b.bankDebits),
+        units: (a, b) => cmpNum(a.salesUnits, b.salesUnits),
+        sales: (a, b) => cmpNum(a.salesTotal, b.salesTotal),
+        opex: (a, b) => cmpNum(a.opex, b.opex),
+        capex: (a, b) => cmpNum(a.capex, b.capex),
+        net: (a, b) =>
+          cmpNum(
+            a.salesTotal - a.receiptsTotal - a.opex,
+            b.salesTotal - b.receiptsTotal - b.opex,
+          ),
+      }),
+    [monthlySummary, monthlySort],
+  );
+
+  const monthlyTotals = useMemo(() => {
+    const receiptCount = monthlySummary.reduce((a, m) => a + m.receiptCount, 0);
+    const receiptsTotal = round2(monthlySummary.reduce((a, m) => a + m.receiptsTotal, 0));
+    const bankCredits = round2(monthlySummary.reduce((a, m) => a + m.bankCredits, 0));
+    const bankDebits = round2(monthlySummary.reduce((a, m) => a + m.bankDebits, 0));
+    const salesUnits = monthlySummary.reduce((a, m) => a + m.salesUnits, 0);
+    const salesTotal = round2(monthlySummary.reduce((a, m) => a + m.salesTotal, 0));
+    const opexTotal = round2(monthlySummary.reduce((a, m) => a + m.opex, 0));
+    const capexTotal = round2(monthlySummary.reduce((a, m) => a + m.capex, 0));
+    return {
+      receiptCount,
+      receiptsTotal,
+      bankCredits,
+      bankDebits,
+      bankNet: round2(bankCredits - bankDebits),
+      salesUnits,
+      salesTotal,
+      opexTotal,
+      capexTotal,
+      netOperating: round2(salesTotal - receiptsTotal - opexTotal),
+    };
+  }, [monthlySummary]);
+
+  const chartMonthly = useMemo(
+    () =>
+      monthlySummary
+        .filter((m) => /^\d{4}-\d{2}$/.test(m.month))
+        .slice()
+        .sort((a, b) => a.month.localeCompare(b.month)),
+    [monthlySummary],
+  );
+
+  const sortedReceipts = useMemo(
+    () =>
+      sortByState(filtered.receipts, recSort, {
+        date: (a, b) => cmpText(a.date, b.date),
+        batch: (a, b) => cmpText(a.batch, b.batch),
+        supplier: (a, b) => cmpText(a.supplier, b.supplier),
+        receiptNo: (a, b) => cmpText(a.receiptNo, b.receiptNo),
+        name: (a, b) => cmpText(a.name, b.name),
+        total: (a, b) => cmpNum(a.total, b.total),
+      }),
+    [filtered.receipts, recSort],
+  );
+
+  const sortedBank = useMemo(
+    () =>
+      sortByState(filtered.bank, bankSort, {
+        date: (a, b) => cmpText(a.dateIso, b.dateIso),
+        batch: (a, b) => cmpText(a.batch, b.batch),
+        category: (a, b) => cmpText(a.category, b.category),
+        desc: (a, b) => cmpText(a.description || a.statement, b.description || b.statement),
+        debit: (a, b) => cmpNum(a.debit, b.debit),
+        credit: (a, b) => cmpNum(a.credit, b.credit),
+        balance: (a, b) => cmpNum(a.balance, b.balance),
+      }),
+    [filtered.bank, bankSort],
+  );
+
+  const sortedSales = useMemo(
+    () =>
+      sortByState(filtered.sales, salesSort, {
+        date: (a, b) => cmpText(a.dateIso, b.dateIso),
+        batch: (a, b) => cmpText(a.batch, b.batch),
+        machine: (a, b) => cmpText(a.machine, b.machine),
+        product: (a, b) => cmpText(a.product, b.product),
+        qty: (a, b) => cmpNum(a.qty, b.qty),
+        sales: (a, b) => cmpNum(a.sales, b.sales),
+        payment: (a, b) => cmpText(a.payment, b.payment),
+        status: (a, b) =>
+          cmpText(a.refunded ? 'Refunded' : a.status || 'OK', b.refunded ? 'Refunded' : b.status || 'OK'),
+      }),
+    [filtered.sales, salesSort],
+  );
+
+  const sortedArchives = useMemo(
+    () =>
+      sortByState(archives, batchSort, {
+        label: (a, b) => cmpText(a.label, b.label),
+        period: (a, b) => cmpText(a.periodStart, b.periodStart),
+        receipts: (a, b) => cmpNum(a.receiptsCount, b.receiptsCount),
+        statements: (a, b) => cmpNum(a.statementsCount, b.statementsCount),
+        sales: (a, b) => cmpNum(a.salesCount, b.salesCount),
+        by: (a, b) => cmpText(a.archivedByEmail, b.archivedByEmail),
+        at: (a, b) => cmpText(a.archivedAt, b.archivedAt),
+      }),
+    [archives, batchSort],
+  );
+
+  const pdfFilteredSubCategories = useMemo(
+    () =>
+      analyticsGroupFilter === 'all'
+        ? vendingAnalytics.subCategories
+        : vendingAnalytics.subCategories.filter((s) => s.group === analyticsGroupFilter),
+    [vendingAnalytics.subCategories, analyticsGroupFilter],
+  );
+
+  const pdfFilteredProducts = useMemo(() => {
+    const q = analyticsSearch.trim().toLowerCase();
+    return vendingAnalytics.products.filter((p) => {
+      if (analyticsGroupFilter !== 'all' && p.group !== analyticsGroupFilter) return false;
+      if (analyticsSubFilter !== 'all' && p.subCategory !== analyticsSubFilter) return false;
+      if (
+        q &&
+        !p.product.toLowerCase().includes(q) &&
+        !p.subCategory.toLowerCase().includes(q) &&
+        !p.group.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [vendingAnalytics.products, analyticsGroupFilter, analyticsSubFilter, analyticsSearch]);
+
+  const selectedMonthTitle = useMemo(() => {
+    if (periodMode !== 'month' || !monthVal) return '';
+    return formatMonthTitle(monthVal);
+  }, [periodMode, monthVal]);
+
+  const periodLabel = useMemo(() => {
+    if (periodMode === 'all') return 'All saved dates';
+    if (periodMode === 'month') return selectedMonthTitle || (monthVal ? `Month ${monthVal}` : 'Selected month');
+    if (fromDate && toDate) return fromDate === toDate ? `Date ${fromDate}` : `${fromDate} to ${toDate}`;
+    if (fromDate) return `From ${fromDate}`;
+    if (toDate) return `Up to ${toDate}`;
+    return 'Selected date range';
+  }, [periodMode, monthVal, selectedMonthTitle, fromDate, toDate]);
+
+  const reportTitle = useMemo(() => {
+    if (periodMode === 'month' && selectedMonthTitle) {
+      return `Komas Putra â€” Monthly Report (${selectedMonthTitle})`;
+    }
+    if (periodMode === 'range') {
+      return `Komas Putra â€” Report (${periodLabel})`;
+    }
+    return 'Komas Putra â€” Vending & Financial Report';
+  }, [periodMode, selectedMonthTitle, periodLabel]);
+
+  const reportStamp = useMemo(() => {
+    if (periodMode === 'month' && monthVal) {
+      return selectedMonthTitle
+        ? `${monthVal}_${selectedMonthTitle.replace(/\s+/g, '-')}`
+        : monthVal;
+    }
+    if (periodMode === 'range' && (fromDate || toDate)) {
+      return `${fromDate || 'start'}_to_${toDate || 'end'}`;
+    }
+    return 'all-dates';
+  }, [periodMode, monthVal, selectedMonthTitle, fromDate, toDate]);
+
+  const handleArchive = async (resetActive: boolean) => {
+    if (!canEdit) return;
+    if (resetActive && !canDelete) return;
+    if (activeTotalCount === 0) {
+      setStatusMsg('Active workspace is empty â€” upload or enter receipts, statements, or sales first.');
+      return;
+    }
+    setArchiving(true);
+    setStatusMsg('');
+    try {
+      await onArchiveWorkspace(batchLabel.trim(), resetActive, carryForwardStock);
+      setBatchLabel('');
+      setResetArmed(false);
+      setStatusMsg(
+        resetActive
+          ? carryForwardStock
+            ? 'Batch archived to cloud storage and workspace reset â€” remaining In Stock quantities & SKU mappings retained as Opening Stock for the new period.'
+            : 'Batch archived permanently to cloud storage and active workspace cleared completely.'
+          : 'Snapshot saved to cloud archive history (active workspace kept).',
+      );
+    } catch (err: unknown) {
+      setStatusMsg(err instanceof Error ? err.message : 'Failed to archive workspace.');
+    } finally {
+      setArchiving(false);
+    }
+  };
+
+  const handleExportReport = async () => {
+    if (!onGuardExport()) return;
+    const summaryRows: SheetCell[][] = [
+      [reportTitle, ''],
+      ['Period', periodLabel],
+      ['Scope', scope === 'all' ? 'Active + Archived History' : scope === 'active' ? 'Active Workspace' : 'Archived History'],
+      ['Generated', new Date().toISOString().slice(0, 19).replace('T', ' ')],
+      ['', ''],
+      ['Metric', 'Value'],
+      ['Supplier Receipts Count', totals.receiptsCount],
+      [`Supplier Purchases (${currency})`, totals.receiptsTotal],
+      ['Bank Transactions Count', totals.bankCount],
+      [`Bank Credits / Inflow (${currency})`, totals.bankCredit],
+      [`Bank Debits / Outflow (${currency})`, totals.bankDebit],
+      [`Bank Net Cash Flow (${currency})`, totals.bankNet],
+      ['Vending Sales Units', totals.salesUnits],
+      [`Vending Sales Revenue (${currency})`, totals.salesTotal],
+      [`Net Operating (Sales âˆ’ Receipts) (${currency})`, totals.netOperating],
+    ];
+
+    const monthlyHead: SheetCell[] = [
+      'Month',
+      'Receipts (#)',
+      `Supplier Purchases (${currency})`,
+      'Vending Units',
+      `Vending Sales (${currency})`,
+      `Bank Inflow (${currency})`,
+      `Bank Outflow (${currency})`,
+      `Bank Net (${currency})`,
+      `OPEX (${currency})`,
+      `CAPEX (${currency})`,
+      `Net Operating (${currency})`,
+    ];
+    const monthlyRows: SheetCell[][] = monthlySummary.map((m) => [
+      m.month,
+      m.receiptCount,
+      m.receiptsTotal,
+      m.salesUnits,
+      m.salesTotal,
+      m.bankCredits,
+      m.bankDebits,
+      round2(m.bankCredits - m.bankDebits),
+      m.opex,
+      m.capex,
+      round2(m.salesTotal - m.receiptsTotal - m.opex),
+    ]);
+
+    const recHead: SheetCell[] = ['Date', 'Batch', 'Supplier', 'Receipt No', `Total (${currency})`, 'Source File'];
+    const recRows: SheetCell[][] = filtered.receipts.map((r) => [
+      r.date,
+      r.batch,
+      r.supplier,
+      r.receiptNo,
+      r.total,
+      r.name,
+    ]);
+
+    const bankHead: SheetCell[] = [
+      'Date',
+      'Batch',
+      'Statement',
+      'Category',
+      'Description',
+      `Debit (${currency})`,
+      `Credit (${currency})`,
+      `Balance (${currency})`,
+    ];
+    const bankRows: SheetCell[][] = filtered.bank.map((b) => [
+      b.dateIso,
+      b.batch,
+      b.statement,
+      b.category,
+      b.description,
+      b.debit,
+      b.credit,
+      b.balance,
+    ]);
+
+    const salesHead: SheetCell[] = [
+      'Date',
+      'Batch',
+      'Machine',
+      'Product',
+      'Group',
+      'Sub-Category',
+      'Qty',
+      `Sales (${currency})`,
+      'Payment',
+      'Status',
+    ];
+    const salesRows: SheetCell[][] = filtered.sales.map((s) => {
+      const catProd = catalogIndex
+        ? matchCatalogProductForVendingName(
+            s.product,
+            scopedData.mergedMappings,
+            products,
+            catalogIndex,
+          )?.product ?? null
+        : null;
+      const canonicalName = catProd ? formatCatalogProductLabel(catProd) : s.product;
+      const cls = classifyReportProductWithCatalog(canonicalName, catProd, reportPrefs);
+      return [
+        s.dateIso,
+        s.batch,
+        s.machine,
+        canonicalName,
+        cls.group,
+        cls.subCategory,
+        s.qty,
+        s.sales,
+        s.payment,
+        s.status,
+      ];
+    });
+
+    const vk = vendingAnalytics.kpis;
+    const vendingKpiRows: SheetCell[][] = [
+      ['Vending KPI Summary (Report Only)', ''],
+      ['Period', periodLabel],
+      ['Machine Filter', activeMachineFilter === 'all' ? 'All Machines' : activeMachineFilter],
+      ['', ''],
+      ['KPI Metric', 'Value'],
+      ['Active Selling Days', vk.activeDays],
+      [`Total Sales Revenue (${currency})`, vk.totalSalesRevenue],
+      ['Total Units Sold', vk.totalUnitsSold],
+      ['Valid Orders', vk.validOrderCount],
+      [`Daily Average Revenue (${currency})`, vk.dailyAvgRevenue],
+      ['Daily Average Units', vk.dailyAvgUnits],
+      [`Average Transaction Value (${currency})`, vk.avgTransactionValue],
+      ['Vend Success Rate (%)', vk.vendSuccessRatePct],
+      ['Failed Orders (#)', vk.failedOrderCount],
+      [`Failed Amount (${currency})`, vk.failedAmount],
+      ['Unrefunded Failed Orders (#)', vk.unrefundedCount],
+      [`Unrefunded Amount (${currency})`, vk.unrefundedAmount],
+      ['Cashless Mix (%)', vk.cashlessMixPct],
+      [`Cashless Revenue (${currency})`, vk.cashlessRevenue],
+      [`Cash Revenue (${currency})`, vk.cashRevenue],
+      [`Reconciled COGS (${currency})`, vk.reconciledCogs],
+      ['COGS Covered by Purchase Cost (%)', vk.cogsReceiptMatchedPct],
+      [`Gross Profit (${currency})`, vk.grossProfit],
+      ['Gross Margin (%)', vk.grossMarginPct],
+      [`Bank Cashless / QR Credits (${currency})`, vk.bankCashlessCredits],
+      [`Cashless Bank Payout Diff (${currency})`, vk.cashlessBankVariance],
+      [`Operating Expenses / OPEX in Period (${currency})`, vk.operatingExpensesTotal],
+      [`Net Operating Profit (${currency})`, vk.netProfit],
+      ['Net Margin (%)', vk.netMarginPct],
+      [`CAPEX Added in Period (${currency})`, vk.periodCapexTotal],
+      [`Total CAPEX Invested (${currency})`, vk.totalCapexInvested],
+      [`Cumulative Net Profit (${currency})`, vk.cumulativeNetOpProfit],
+      ['ROI Recovered (%)', vk.roiRecoveredPct],
+      [`Remaining to Break-Even (${currency})`, vk.roiRemainingAmount],
+      ['Estimated Months to ROI', vk.estimatedMonthsToRoi ?? 'â€”'],
+      ['Projected ROI Target Month', vk.roiBreakEvenReached ? 'ROI Reached' : (vk.estimatedRoiMonth || 'â€”')],
+      ['Peak Hour', vk.peakHour ? `${vk.peakHour.label} (${currency} ${fmtMoney(vk.peakHour.revenue)})` : 'â€”'],
+      ['Best Day of Week', vk.bestDow ? `${vk.bestDow.label} (${currency} ${fmtMoney(vk.bestDow.revenue)})` : 'â€”'],
+      ['Out-of-Stock SKUs', vk.outOfStockCount],
+      ['Critical / Low-Stock SKUs', vk.criticalStockCount + vk.lowStockCount],
+      ['Physical Count Variance (Units)', vk.countedSkusCount > 0 ? vk.totalVarianceUnits : 'No counts'],
+    ];
+
+    const catHead: SheetCell[] = [
+      'Level',
+      'Group',
+      'Sub-Category',
+      'SKUs',
+      'Units Sold',
+      `Avg Price (${currency})`,
+      `Revenue (${currency})`,
+      'Share (%)',
+      `COGS (${currency})`,
+      `Gross Profit (${currency})`,
+      'Margin (%)',
+    ];
+    const catRows: SheetCell[][] = [
+      ...vendingAnalytics.categoryGroups.map((g): SheetCell[] => [
+        'Group Total',
+        g.group,
+        'All Sub-Categories',
+        g.skuCount,
+        g.unitsSold,
+        g.unitsSold > 0 ? round2(g.revenue / g.unitsSold) : 0,
+        g.revenue,
+        g.revenueSharePct,
+        g.cogs,
+        g.grossProfit,
+        g.grossMarginPct,
+      ]),
+      ...vendingAnalytics.subCategories.map((sc): SheetCell[] => [
+        'Sub-Category',
+        sc.group,
+        sc.subCategory,
+        sc.skuCount,
+        sc.unitsSold,
+        sc.avgPrice,
+        sc.revenue,
+        sc.revenueSharePct,
+        sc.cogs,
+        sc.grossProfit,
+        sc.grossMarginPct,
+      ]),
+    ];
+
+    const prodHead: SheetCell[] = [
+      'Product',
+      'Group',
+      'Sub-Category',
+      'Category Source',
+      'Units Sold',
+      `Avg Price (${currency})`,
+      `Revenue (${currency})`,
+      `Unit Cost (${currency})`,
+      'Cost Source',
+      `COGS (${currency})`,
+      `Gross Profit (${currency})`,
+      'Margin (%)',
+      'In Stock',
+      'Est. Days Left',
+      'Stock Risk',
+    ];
+    const prodRows: SheetCell[][] = vendingAnalytics.products.map((p) => [
+      p.product,
+      p.group,
+      p.subCategory,
+      p.categorySource,
+      p.unitsSold,
+      p.avgPrice,
+      p.revenue,
+      p.unitCost ?? '',
+      p.costSource,
+      p.cogs,
+      p.grossProfit,
+      p.grossMarginPct ?? '',
+      p.inStock ?? '',
+      p.daysRemaining ?? '',
+      p.stockRisk,
+    ]);
+
+    const machHead: SheetCell[] = [
+      'Machine',
+      'Valid Orders',
+      'Failed Orders',
+      'Success Rate (%)',
+      'Units Sold',
+      `Revenue (${currency})`,
+      'Share (%)',
+      `Daily Avg (${currency})`,
+      'Cashless (%)',
+      `COGS (${currency})`,
+      `Gross Profit (${currency})`,
+      'Margin (%)',
+    ];
+    const machRows: SheetCell[][] = vendingAnalytics.machines.map((m) => [
+      m.machine,
+      m.validOrders,
+      m.failedOrders,
+      m.successRatePct,
+      m.unitsSold,
+      m.revenue,
+      m.revenueSharePct,
+      m.dailyAvgRevenue,
+      m.cashlessPct,
+      m.cogs,
+      m.grossProfit,
+      m.grossMarginPct,
+    ]);
+
+    const expHead: SheetCell[] = [
+      'Month',
+      `Rent (${currency})`,
+      `Electricity (${currency})`,
+      `Telemetry / SIM (${currency})`,
+      `Transport (${currency})`,
+      `Other (${currency})`,
+      `Total Expense (${currency})`,
+      'Notes',
+    ];
+    const expMonthKeys = Array.from(
+      new Set([
+        ...vk.scopedMonthKeys,
+        ...Object.keys(reportPrefs.monthlyExpenses || {}).filter((m) => /^\d{4}-\d{2}$/.test(m)),
+      ]),
+    ).sort();
+    const expRows: SheetCell[][] = expMonthKeys.map((mk) => {
+      const ex = reportPrefs.monthlyExpenses[mk];
+      const tot = sumMonthlyExpense(ex);
+      return [
+        mk,
+        ex?.rent || 0,
+        ex?.electricity || 0,
+        ex?.telemetry || 0,
+        ex?.restockTransport || 0,
+        ex?.other || 0,
+        tot,
+        ex?.note || '',
+      ];
+    });
+
+    const capexHead: SheetCell[] = [
+      'CAPEX Month',
+      'Machine',
+      'Category',
+      'Description',
+      `Amount (${currency})`,
+      'Notes',
+    ];
+    const capexList = (reportPrefs.capexItems || [])
+      .filter((c) => activeMachineFilter === 'all' || c.machine === activeMachineFilter)
+      .slice()
+      .sort((a, b) => b.month.localeCompare(a.month));
+    const capexRows: SheetCell[][] = [
+      ...capexList.map((c): SheetCell[] => [
+        c.month,
+        c.machine,
+        c.category,
+        c.description,
+        c.amount,
+        c.note || '',
+      ]),
+      ['TOTAL CAPEX', '', '', `${capexList.length} item(s)`, sumCapexItems(capexList), ''],
+    ];
+
+    const riskHead: SheetCell[] = ['SKU', 'Size', 'Group', 'Sub-Category', 'In Stock', 'Daily Velocity', 'Days Left', 'Risk'];
+    const riskRows: SheetCell[][] = vendingAnalytics.stockAlerts.map((s) => [
+      s.productName,
+      s.sizeLabel,
+      s.group,
+      s.subCategory,
+      s.inStock,
+      s.dailyVelocity,
+      s.daysRemaining ?? '',
+      s.risk,
+    ]);
+
+    const specs: ExcelSheetSpec[] = [
+      { name: 'Summary', rows: summaryRows, widths: [42, 24], title: [0], head: [5], boldCol0: true },
+      { name: 'Vending KPIs', rows: vendingKpiRows, widths: [42, 26], title: [0], head: [4], boldCol0: true },
+      { name: 'Category Breakdown', rows: [catHead, ...catRows], widths: [14, 16, 26, 10, 12, 14, 16, 10, 14, 16, 12], freeze: 1 },
+      { name: 'Product Profitability', rows: [prodHead, ...prodRows], widths: [32, 15, 24, 14, 12, 12, 15, 13, 12, 14, 15, 11, 11, 13, 12], freeze: 1 },
+      { name: 'Machine Summary', rows: [machHead, ...machRows], widths: [24, 13, 13, 15, 12, 15, 10, 15, 12, 14, 15, 11], freeze: 1 },
+      { name: 'Monthly Breakdown', rows: [monthlyHead, ...monthlyRows], widths: [14, 14, 22, 15, 20, 18, 18, 18, 16, 16, 22], freeze: 1 },
+      { name: 'Expenses & Stock Risk', rows: [expHead, ...expRows, [], capexHead, ...capexRows, [], riskHead, ...riskRows], widths: [26, 18, 22, 26, 14, 14, 16, 24], freeze: 1 },
+      { name: 'Receipts', rows: [recHead, ...recRows], widths: [14, 22, 32, 20, 16, 28], freeze: 1 },
+      { name: 'Bank Transactions', rows: [bankHead, ...bankRows], widths: [14, 22, 26, 18, 40, 14, 14, 16], freeze: 1 },
+      { name: 'Vending Sales', rows: [salesHead, ...salesRows], widths: [14, 22, 18, 30, 15, 24, 10, 14, 14, 14], freeze: 1 },
+    ];
+
+    const fn = `Komas-Putra_Report_${reportStamp}.xlsx`;
+    triggerDownload(fn, await buildXlsx(specs));
+    onLogExport('Exported period report (XLSX)', `${fn} Â· ${periodLabel}`);
+  };
+
+  const handleExportPdf = async () => {
+    if (!onGuardExport() || exportingPdf) return;
+    setExportingPdf(true);
+    try {
+      const scopeLabel =
+        scope === 'all'
+          ? 'Active + Archived History'
+          : scope === 'active'
+            ? 'Active Workspace'
+            : 'Archived History';
+
+      if (pdfRenderMode === 'screen' && reportSectionRef.current) {
+        const res = await buildScreenCaptureReportPdf({
+          reportEl: reportSectionRef.current,
+          pageMode: pdfPageMode,
+          reportTitle,
+          reportStamp,
+          periodLabel,
+          analytics: vendingAnalytics,
+          monthlyCount: monthlySummary.length,
+        });
+        onLogExport(
+          `Exported 1:1 Screen PDF (${res.formatUsed.toUpperCase()} Landscape)`,
+          `${res.filename} Â· ${periodLabel}`,
+        );
+      } else {
+        const res = await buildAndDownloadReportPdf({
+          pageMode: pdfPageMode,
+          reportTitle,
+          reportStamp,
+          periodLabel,
+          scopeLabel,
+          machineFilter: activeMachineFilter,
+          currency,
+          logoPath: '/assets/aistudio/KomasPutra-300_db39d4ae.png',
+          totals,
+          monthlySummary,
+          analytics: vendingAnalytics,
+          reportPrefs,
+          viewState: {
+            heroChartType,
+            heroMetricFocus,
+            heroGroupScope,
+            analyticsGroupFilter,
+            analyticsSubFilter,
+            analyticsSearch,
+            analyticsDrillView,
+            timeChartMode,
+            detailView,
+            filteredProducts: pdfFilteredProducts,
+            filteredSubCategories: pdfFilteredSubCategories,
+            detailReceipts: sortedReceipts,
+            detailBank: sortedBank,
+            detailSales: sortedSales,
+            detailArchives: sortedArchives,
+          },
+        });
+        onLogExport(
+          `Exported Selected-View PDF (${res.formatUsed.toUpperCase()} Landscape)`,
+          `${res.filename} Â· ${periodLabel}`,
+        );
+      }
+    } finally {
+      setExportingPdf(false);
+    }
+  };
+
+  return (
+    <section ref={reportSectionRef}>
+      <header data-pdf-block="report-header" className="oh-header-grad px-4 py-7">
+        <div className="max-w-[1100px] mx-auto grid grid-cols-1 md:grid-cols-[1fr_auto] gap-5 items-center">
+          <div className="flex items-center gap-4">
+            <div className="bg-white rounded-xl p-1.5 shadow-sm shrink-0">
+              <img
+                src="/assets/aistudio/KomasPutra-300_db39d4ae.png"
+                alt="Komas Putra logo"
+                className="w-12 h-12 sm:w-14 sm:h-14 object-contain"
+              />
+            </div>
+            <div>
+              <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight">
+                {reportTitle}
+              </h1>
+              <p className="text-sm text-white/90 mt-1 max-w-2xl">
+                Combined reporting across Supplier Receipts, Bank Statements, and Vending Sales saved in cloud storageâ€”including historical batches archived before resetting your workspace for fresh entries.
+              </p>
+            </div>
+          </div>
+          <dl className="grid grid-cols-2 md:grid-cols-1 gap-2 min-w-[230px]">
+            <div className="bg-white/15 rounded-lg px-3 py-1.5">
+              <dt className="text-[11px] text-white/80">Active in Cloud</dt>
+              <dd className="text-xs font-semibold tabular-nums">
+                {receipts.length} receipts Â· {statements.length} stmts Â· {vendingData.sales?.length || 0} sales
+              </dd>
+            </div>
+            <div className="bg-white/15 rounded-lg px-3 py-1.5">
+              <dt className="text-[11px] text-white/80">Archived batches in DB</dt>
+              <dd className="text-sm font-semibold tabular-nums">{archives.length}</dd>
+            </div>
+          </dl>
+        </div>
+      </header>
+
+      <div className="max-w-[1100px] mx-auto px-4 py-6 pb-16 space-y-5">
+        {/* Cloud Archive & Reset for Fresh Data */}
+        <div className="oh-panel rounded-xl p-4 space-y-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="font-display text-sm font-semibold flex items-center gap-2">
+                <Database className="w-4 h-4 text-[var(--accent)]" />
+                <span>Cloud Storage &amp; Fresh Workspace Reset</span>
+              </h2>
+              <p className="text-xs text-[var(--muted)] mt-0.5 max-w-3xl">
+                Before clicking <b>Clear</b> on any tab to start fresh, archive your current batch here so all receipts, bank statements, and vending sales remain saved in cloud storage for future monthly and date reporting.
+              </p>
+            </div>
+            <span className="text-xs font-medium px-2.5 py-1 rounded-md bg-[var(--okbg)] text-[var(--ok)] tabular-nums">
+              {receipts.length} receipts Â· {statements.length} statements Â· {vendingData.sales?.length || 0} sales in active DB
+            </span>
+          </div>
+
+          {canEdit && (
+            <div className="space-y-2.5 pt-1">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <input
+                  type="text"
+                  value={batchLabel}
+                  onChange={(e) => setBatchLabel(e.target.value)}
+                  placeholder="Optional batch label (e.g. Nov 2026)"
+                  className="flex-1 min-w-[220px] max-w-xs px-3 py-1.5 rounded-lg oh-field text-xs"
+                />
+                <button
+                  type="button"
+                  disabled={archiving || activeTotalCount === 0}
+                  onClick={() => handleArchive(false)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg oh-btn-alt text-xs cursor-pointer disabled:opacity-50"
+                >
+                  <Archive className="w-3.5 h-3.5" />
+                  <span>Save snapshot to DB</span>
+                </button>
+                {canDelete && (
+                  <button
+                    type="button"
+                    disabled={archiving || activeTotalCount === 0}
+                    onClick={() => {
+                      if (!resetArmed) {
+                        setResetArmed(true);
+                        setTimeout(() => setResetArmed(false), 5000);
+                        return;
+                      }
+                      handleArchive(true);
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs cursor-pointer disabled:opacity-50 ${
+                      resetArmed ? 'oh-btn-danger' : 'oh-btn-primary'
+                    }`}
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>
+                      {resetArmed
+                        ? carryForwardStock
+                          ? 'Click again to archive & reset (keep opening stock)'
+                          : 'Click again to archive & wipe active workspace'
+                        : 'Archive to DB & Reset workspace for fresh data'}
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              {canDelete && (
+                <label className="inline-flex items-center gap-2 text-xs text-[var(--muted)] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={carryForwardStock}
+                    onChange={(e) => setCarryForwardStock(e.target.checked)}
+                    className="rounded border-[var(--line)] accent-[var(--accent)]"
+                  />
+                  <span>
+                    Carry forward closing <strong className="text-[var(--ink)]">In Stock</strong> quantities &amp; SKU mappings as Opening Stock for the new month
+                  </span>
+                </label>
+              )}
+            </div>
+          )}
+
+          {statusMsg && (
+            <p className="text-xs text-[var(--ok)] font-medium">{statusMsg}</p>
+          )}
+        </div>
+
+        {/* Date / Month & Scope Filter Bar */}
+        <div className="oh-panel rounded-xl p-4 space-y-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--muted)]">
+              <Calendar className="w-4 h-4 text-[var(--accent)]" />
+              <span>Filter period:</span>
+            </div>
+
+            <div className="inline-flex rounded-lg border border-[var(--line)] overflow-hidden text-xs">
+              {(
+                [
+                  ['all', 'All dates'],
+                  ['month', 'By month'],
+                  ['range', 'Selected date / range'],
+                ] as [PeriodMode, string][]
+              ).map(([m, label]) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setPeriodMode(m)}
+                  className={`px-3 py-1.5 cursor-pointer ${
+                    periodMode === m
+                      ? 'bg-[var(--accent)] text-[var(--accent-ink)] font-semibold'
+                      : 'bg-[var(--panel)] text-[var(--muted)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {periodMode === 'month' && (
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="month"
+                  value={monthVal}
+                  onChange={(e) => setMonthVal(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-lg oh-field text-xs font-mono-num"
+                />
+                {availableMonths.slice(0, 6).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setMonthVal(m)}
+                    className={`px-2 py-1 rounded-md text-xs font-mono-num border cursor-pointer ${
+                      monthVal === m
+                        ? 'border-[var(--accent)] bg-[var(--accent)]/10 text-[var(--accent)] font-semibold'
+                        : 'border-[var(--line)] text-[var(--muted)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {periodMode === 'range' && (
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <label className="flex items-center gap-1.5 text-[var(--muted)]">
+                  <span>From</span>
+                  <input
+                    type="date"
+                    value={fromDate}
+                    onChange={(e) => setFromDate(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg oh-field text-xs font-mono-num"
+                  />
+                </label>
+                <label className="flex items-center gap-1.5 text-[var(--muted)]">
+                  <span>To</span>
+                  <input
+                    type="date"
+                    value={toDate}
+                    onChange={(e) => setToDate(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg oh-field text-xs font-mono-num"
+                  />
+                </label>
+                {fromDate && (
+                  <button
+                    type="button"
+                    onClick={() => setToDate(fromDate)}
+                    className="px-2 py-1 rounded-md border border-[var(--line)] text-[var(--muted)] hover:text-[var(--ink)] cursor-pointer"
+                  >
+                    Single day ({fromDate})
+                  </button>
+                )}
+              </div>
+            )}
+
+            <div className="ml-auto flex flex-wrap items-center gap-2">
+              <select
+                value={scope}
+                onChange={(e) => setScope(e.target.value as ScopeMode)}
+                aria-label="Report data scope"
+                className="px-2.5 py-1.5 rounded-lg oh-field text-xs"
+              >
+                <option value="all">All Cloud data (Active + Archives)</option>
+                <option value="active">Active workspace only</option>
+                <option value="archived">Archived batches only</option>
+              </select>
+
+              {scope === 'archived' && archives.length > 0 && (
+                <select
+                  value={archiveIdFilter}
+                  onChange={(e) => setArchiveIdFilter(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-lg oh-field text-xs"
+                >
+                  <option value="all">All archived batches</option>
+                  {archives.map((a) => (
+                    <option key={a.id} value={String(a.id)}>
+                      {a.label} ({a.receiptsCount}R / {a.statementsCount}B / {a.salesCount}S)
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              <div className="inline-flex flex-wrap items-center rounded-lg border border-[var(--line)] overflow-hidden bg-[var(--panel)]">
+                <select
+                  value={pdfRenderMode}
+                  onChange={(e) => setPdfRenderMode(e.target.value as PdfRenderMode)}
+                  aria-label="PDF export mode"
+                  title="Selected-View PDF uses crisp vector charts & tables matched to active toggles; 1:1 Page Capture PDF captures the exact screen layout"
+                  className="px-2 py-1.5 text-xs bg-transparent text-[var(--ink)] outline-none cursor-pointer border-r border-[var(--line)]"
+                >
+                  <option value="selected">Selected-View PDF</option>
+                  <option value="screen">1:1 Page Capture PDF</option>
+                </select>
+                <select
+                  value={pdfPageMode}
+                  onChange={(e) => setPdfPageMode(e.target.value as PdfPageMode)}
+                  aria-label="PDF paper size"
+                  title="Choose Auto (A4 normal / A3 large), A4 Landscape, or A3 Landscape"
+                  className="px-2 py-1.5 text-xs bg-transparent text-[var(--ink)] outline-none cursor-pointer border-r border-[var(--line)]"
+                >
+                  <option value="auto">Auto (A4 / A3)</option>
+                  <option value="a4">A4 Landscape</option>
+                  <option value="a3">A3 Landscape</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={handleExportPdf}
+                  disabled={!canExport || exportingPdf}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 oh-btn-alt text-xs cursor-pointer disabled:opacity-50 border-0 rounded-none"
+                >
+                  <FileText className="w-3.5 h-3.5 text-[var(--accent)]" />
+                  <span>{exportingPdf ? 'Exporting PDFâ€¦' : 'Export PDF'}</span>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleExportReport}
+                disabled={!canExport}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg oh-btn-primary text-xs cursor-pointer disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export Excel</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Hero Section: Sales & Profit Category Graph (Bar / Pie / Radar) */}
+        <ReportCategoryHero
+          analytics={vendingAnalytics}
+          machineList={machineList}
+          machineFilter={activeMachineFilter}
+          onChangeMachineFilter={setMachineFilter}
+          periodLabel={periodLabel}
+          currency={currency}
+          canResetPeriod={periodMode !== 'all'}
+          onResetPeriod={() => setPeriodMode('all')}
+          onOpenCategoryModal={() => setShowCategoryModal(true)}
+          chartType={heroChartType}
+          onChangeChartType={setHeroChartType}
+          metricFocus={heroMetricFocus}
+          onChangeMetricFocus={setHeroMetricFocus}
+          groupScope={heroGroupScope}
+          onChangeGroupScope={setHeroGroupScope}
+        />
+
+        {/* Summary KPI Cards */}
+        <div data-pdf-block="summary-cards" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="oh-panel rounded-xl p-4">
+            <div className="text-xs text-[var(--muted)]">Supplier Receipts ({periodLabel})</div>
+            <div className="text-xl font-bold tabular-nums mt-1">
+              {currency} {fmtMoney(totals.receiptsTotal)}
+            </div>
+            <div className="text-xs text-[var(--muted)] mt-0.5 tabular-nums">
+              {totals.receiptsCount} receipt(s)
+            </div>
+          </div>
+          <div className="oh-panel rounded-xl p-4">
+            <div className="text-xs text-[var(--muted)]">Vending Sales</div>
+            <div className="text-xl font-bold tabular-nums mt-1 text-[var(--ok)]">
+              {currency} {fmtMoney(totals.salesTotal)}
+            </div>
+            <div className="text-xs text-[var(--muted)] mt-0.5 tabular-nums">
+              {totals.salesCount} sale(s) Â· {totals.salesUnits} units
+            </div>
+          </div>
+          <div className="oh-panel rounded-xl p-4">
+            <div className="text-xs text-[var(--muted)]">Bank Inflow / Outflow</div>
+            <div className="text-xl font-bold tabular-nums mt-1">
+              {currency} {fmtMoney(totals.bankNet)}
+            </div>
+            <div className="text-xs text-[var(--muted)] mt-0.5 tabular-nums">
+              In: {fmtMoney(totals.bankCredit)} Â· Out: {fmtMoney(totals.bankDebit)}
+            </div>
+          </div>
+          <div className="oh-panel rounded-xl p-4">
+            <div className="text-xs text-[var(--muted)]">Net (Vending âˆ’ Receipts)</div>
+            <div
+              className={`text-xl font-bold tabular-nums mt-1 ${
+                totals.netOperating >= 0 ? 'text-[var(--ok)]' : 'text-[var(--bad)]'
+              }`}
+            >
+              {currency} {fmtMoney(totals.netOperating)}
+            </div>
+            <div className="text-xs text-[var(--muted)] mt-0.5">
+              {totals.bankCount} bank txn(s) in range
+            </div>
+          </div>
+        </div>
+
+        {/* Vending KPIs & Drink / Food & Snacks Category Intelligence */}
+        <ReportVendingAnalyticsSection
+          analytics={vendingAnalytics}
+          machineList={machineList}
+          machineFilter={activeMachineFilter}
+          onChangeMachineFilter={setMachineFilter}
+          periodLabel={periodLabel}
+          currency={currency}
+          reportPrefs={reportPrefs}
+          onOpenCategoryModal={() => setShowCategoryModal(true)}
+          onOpenExpenseModal={(tab = 'opex') => {
+            setExpenseModalTab(tab);
+            setShowExpenseModal(true);
+          }}
+          groupFilter={analyticsGroupFilter}
+          onChangeGroupFilter={setAnalyticsGroupFilter}
+          subCategoryFilter={analyticsSubFilter}
+          onChangeSubCategoryFilter={setAnalyticsSubFilter}
+          productSearch={analyticsSearch}
+          onChangeProductSearch={setAnalyticsSearch}
+          drillView={analyticsDrillView}
+          onChangeDrillView={setAnalyticsDrillView}
+          timeChartMode={timeChartMode}
+          onChangeTimeChartMode={setTimeChartMode}
+        />
+
+        {/* Monthly Financial Performance */}
+        <div data-pdf-block="monthly" className="oh-panel rounded-xl overflow-hidden">
+          <div className="px-4 py-3 border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-display text-sm font-semibold flex items-center gap-2">
+                <BarChart3 className="w-4 h-4 text-[var(--accent)]" />
+                <span>Monthly Financial Performance</span>
+              </h2>
+              <p className="text-xs text-[var(--muted)] mt-0.5">
+                Aggregates supplier receipts, vending sales, and bank statement cash flow by month. Click any month to focus the detailed tables below.
+              </p>
+            </div>
+            {periodMode === 'month' && (
+              <button
+                type="button"
+                onClick={() => setPeriodMode('all')}
+                className="px-2.5 py-1 rounded-lg oh-btn-alt text-xs cursor-pointer"
+              >
+                Show all months
+              </button>
+            )}
+          </div>
+
+          {chartMonthly.length > 0 && (
+            <div className="px-4 py-4 border-b border-[var(--line)] bg-[var(--field)]/35">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2 text-[11px] text-[var(--muted)]">
+                <span className="font-semibold text-[var(--ink)]">
+                  Monthly Comparison ({currency})
+                </span>
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-[var(--ok)] inline-block" />
+                    Vending Sales
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-[var(--warn)] inline-block" />
+                    Supplier Receipts
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-[var(--accent)] inline-block" />
+                    Bank Inflow
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-[var(--bad)] inline-block" />
+                    Bank Outflow
+                  </span>
+                </div>
+              </div>
+              {(() => {
+                const maxVal = Math.max(
+                  1,
+                  ...chartMonthly.flatMap((m) => [
+                    m.salesTotal,
+                    m.receiptsTotal,
+                    m.bankCredits,
+                    m.bankDebits,
+                  ]),
+                );
+                const w = Math.max(520, chartMonthly.length * 104);
+                const h = 156;
+                const padB = 24;
+                const padT = 12;
+                const plotH = h - padB - padT;
+                const groupW = (w - 24) / chartMonthly.length;
+                const barW = Math.min(18, Math.max(6, (groupW - 18) / 4));
+                const barsTotalW = barW * 4 + 6;
+                return (
+                  <div className="overflow-x-auto">
+                    <svg
+                      viewBox={`0 0 ${w} ${h}`}
+                      className="w-full min-w-[460px] h-auto max-h-[180px] block"
+                    >
+                      <line
+                        x1={12}
+                        y1={h - padB}
+                        x2={w - 12}
+                        y2={h - padB}
+                        stroke="var(--line)"
+                      />
+                      {chartMonthly.map((m, idx) => {
+                        const gx = 12 + idx * groupW + (groupW - barsTotalW) / 2;
+                        const active = periodMode === 'month' && monthVal === m.month;
+                        const series = [
+                          { label: 'Vending Sales', val: m.salesTotal, color: 'var(--ok)' },
+                          { label: 'Supplier Receipts', val: m.receiptsTotal, color: 'var(--warn)' },
+                          { label: 'Bank Inflow', val: m.bankCredits, color: 'var(--accent)' },
+                          { label: 'Bank Outflow', val: m.bankDebits, color: 'var(--bad)' },
+                        ];
+                        return (
+                          <g
+                            key={m.month}
+                            onClick={() => {
+                              setPeriodMode('month');
+                              setMonthVal(m.month);
+                            }}
+                            className="cursor-pointer"
+                          >
+                            {active && (
+                              <rect
+                                x={12 + idx * groupW + 3}
+                                y={4}
+                                width={groupW - 6}
+                                height={h - 6}
+                                rx={6}
+                                fill="var(--accent)"
+                                opacity={0.08}
+                              />
+                            )}
+                            {series.map((s, si) => {
+                              const bh = s.val > 0 ? Math.max(2, (plotH * s.val) / maxVal) : 0;
+                              const bx = gx + si * (barW + 2);
+                              const by = h - padB - bh;
+                              return (
+                                <rect
+                                  key={s.label}
+                                  x={bx}
+                                  y={by}
+                                  width={barW}
+                                  height={bh}
+                                  rx={2}
+                                  fill={s.color}
+                                  opacity={active ? 1 : 0.85}
+                                >
+                                  <title>
+                                    {m.month} Â· {s.label}: {currency} {fmtMoney(s.val)}
+                                  </title>
+                                </rect>
+                              );
+                            })}
+                            <text
+                              x={12 + idx * groupW + groupW / 2}
+                              y={h - 7}
+                              textAnchor="middle"
+                              fontSize={10}
+                              fontWeight={active ? 'bold' : 'normal'}
+                              fill={active ? 'var(--accent)' : 'var(--muted)'}
+                            >
+                              {m.month}
+                            </text>
+                          </g>
+                        );
+                      })}
+                    </svg>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
+
+          <div className="overflow-auto">
+            <table className="w-full text-xs border-collapse tabular-nums">
+              <thead className="bg-[var(--accent2)] text-white text-left">
+                <tr>
+                  <SortTh label="Month" colKey="month" sort={monthlySort} onSort={(k, d) => setMonthlySort((c) => toggleSortState(c, k, d))} />
+                  <SortTh label="Receipts" colKey="receipts" sort={monthlySort} onSort={(k, d) => setMonthlySort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" />
+                  <SortTh label={`Purchases (${currency})`} colKey="purchases" sort={monthlySort} onSort={(k, d) => setMonthlySort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" />
+                  <SortTh label="Vend Units" colKey="units" sort={monthlySort} onSort={(k, d) => setMonthlySort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" />
+                  <SortTh label={`Vending Sales (${currency})`} colKey="sales" sort={monthlySort} onSort={(k, d) => setMonthlySort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" />
+                  <SortTh label={`Bank In (${currency})`} colKey="inflow" sort={monthlySort} onSort={(k, d) => setMonthlySort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" />
+                  <SortTh label={`Bank Out (${currency})`} colKey="outflow" sort={monthlySort} onSort={(k, d) => setMonthlySort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" />
+                  <SortTh label={`Bank Net (${currency})`} colKey="bankNet" sort={monthlySort} onSort={(k, d) => setMonthlySort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" />
+                  <SortTh label={`OPEX (${currency})`} colKey="opex" sort={monthlySort} onSort={(k, d) => setMonthlySort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" />
+                  <SortTh label={`CAPEX (${currency})`} colKey="capex" sort={monthlySort} onSort={(k, d) => setMonthlySort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" />
+                  <SortTh label={`Net Operating (${currency})`} colKey="net" sort={monthlySort} onSort={(k, d) => setMonthlySort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" />
+                </tr>
+              </thead>
+              <tbody>
+                {sortedMonthly.length === 0 ? (
+                  <tr>
+                    <td colSpan={11} className="py-6 text-center text-[var(--muted)]">
+                      No records found in this scope.
+                    </td>
+                  </tr>
+                ) : (
+                  sortedMonthly.map((m) => {
+                    const net = round2(m.salesTotal - m.receiptsTotal - m.opex);
+                    const bankNet = round2(m.bankCredits - m.bankDebits);
+                    const isMonthSelectable = /^\d{4}-\d{2}$/.test(m.month);
+                    const isActiveMonth = periodMode === 'month' && monthVal === m.month;
+                    return (
+                      <tr
+                        key={m.month}
+                        onClick={() => {
+                          if (!isMonthSelectable) return;
+                          setPeriodMode('month');
+                          setMonthVal(m.month);
+                        }}
+                        className={`border-b border-[var(--line)] ${
+                          isActiveMonth
+                            ? 'bg-[var(--accent)]/10'
+                            : isMonthSelectable
+                              ? 'cursor-pointer hover:bg-[var(--field)]'
+                              : ''
+                        }`}
+                      >
+                        <td className="py-2 px-3 font-mono-num font-semibold">
+                          <span>{m.month}</span>
+                          {isActiveMonth && (
+                            <span className="ml-1.5 px-1.5 py-0.5 rounded bg-[var(--accent)] text-[var(--accent-ink)] text-[10px]">
+                              Filtered
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 text-right">{m.receiptCount}</td>
+                        <td className="py-2 px-3 text-right">{fmtMoney(m.receiptsTotal)}</td>
+                        <td className="py-2 px-3 text-right">{m.salesUnits}</td>
+                        <td className="py-2 px-3 text-right font-semibold">{fmtMoney(m.salesTotal)}</td>
+                        <td className="py-2 px-3 text-right text-[var(--ok)]">{fmtMoney(m.bankCredits)}</td>
+                        <td className="py-2 px-3 text-right text-[var(--bad)]">{fmtMoney(m.bankDebits)}</td>
+                        <td
+                          className={`py-2 px-3 text-right font-medium ${
+                            bankNet >= 0 ? 'text-[var(--ok)]' : 'text-[var(--bad)]'
+                          }`}
+                        >
+                          {fmtMoney(bankNet)}
+                        </td>
+                        <td className="py-2 px-3 text-right text-[var(--warn)]">
+                          {fmtMoney(m.opex)}
+                        </td>
+                        <td className="py-2 px-3 text-right text-[var(--muted)]">
+                          {m.capex > 0 ? fmtMoney(m.capex) : 'â€”'}
+                        </td>
+                        <td
+                          className={`py-2 px-3 text-right font-semibold ${
+                            net >= 0 ? 'text-[var(--ok)]' : 'text-[var(--bad)]'
+                          }`}
+                        >
+                          {fmtMoney(net)}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+              {sortedMonthly.length > 0 && (
+                <tfoot className="bg-[var(--field)] font-semibold border-t-2 border-[var(--line)]">
+                  <tr>
+                    <td className="py-2 px-3">Total ({sortedMonthly.length} mo)</td>
+                    <td className="py-2 px-3 text-right">{monthlyTotals.receiptCount}</td>
+                    <td className="py-2 px-3 text-right">{fmtMoney(monthlyTotals.receiptsTotal)}</td>
+                    <td className="py-2 px-3 text-right">{monthlyTotals.salesUnits}</td>
+                    <td className="py-2 px-3 text-right">{fmtMoney(monthlyTotals.salesTotal)}</td>
+                    <td className="py-2 px-3 text-right text-[var(--ok)]">
+                      {fmtMoney(monthlyTotals.bankCredits)}
+                    </td>
+                    <td className="py-2 px-3 text-right text-[var(--bad)]">
+                      {fmtMoney(monthlyTotals.bankDebits)}
+                    </td>
+                    <td
+                      className={`py-2 px-3 text-right ${
+                        monthlyTotals.bankNet >= 0 ? 'text-[var(--ok)]' : 'text-[var(--bad)]'
+                      }`}
+                    >
+                      {fmtMoney(monthlyTotals.bankNet)}
+                    </td>
+                    <td className="py-2 px-3 text-right text-[var(--warn)]">
+                      {fmtMoney(monthlyTotals.opexTotal)}
+                    </td>
+                    <td className="py-2 px-3 text-right text-[var(--muted)]">
+                      {monthlyTotals.capexTotal > 0 ? fmtMoney(monthlyTotals.capexTotal) : 'â€”'}
+                    </td>
+                    <td
+                      className={`py-2 px-3 text-right ${
+                        monthlyTotals.netOperating >= 0 ? 'text-[var(--ok)]' : 'text-[var(--bad)]'
+                      }`}
+                    >
+                      {fmtMoney(monthlyTotals.netOperating)}
+                    </td>
+                  </tr>
+                </tfoot>
+              )}
+            </table>
+          </div>
+        </div>
+
+        {/* Detailed Records Tabs */}
+        <div data-pdf-block="details" className="oh-panel rounded-xl overflow-hidden">
+          <div className="px-4 py-2.5 border-b border-[var(--line)] flex flex-wrap items-center gap-2">
+            {(
+              [
+                ['receipts', `Supplier Receipts (${filtered.receipts.length})`],
+                ['bank', `Bank Transactions (${filtered.bank.length})`],
+                ['sales', `Vending Sales (${filtered.sales.length})`],
+                ['batches', `Saved Archives (${archives.length})`],
+              ] as [DetailView, string][]
+            ).map(([k, lbl]) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => setDetailView(k)}
+                className={`px-3 py-1.5 rounded-lg text-xs cursor-pointer ${
+                  detailView === k
+                    ? 'bg-[var(--accent)] text-[var(--accent-ink)] font-semibold'
+                    : 'text-[var(--muted)] hover:text-[var(--ink)]'
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+
+          <div className="overflow-auto max-h-[420px] pdf-unscroll">
+            {detailView === 'receipts' && (
+              <table className="w-full text-xs border-collapse tabular-nums">
+                <thead className="sticky top-0 bg-[var(--field)] text-[var(--muted)] text-left">
+                  <tr>
+                    <SortTh label="Date" colKey="date" sort={recSort} onSort={(k, d) => setRecSort((c) => toggleSortState(c, k, d))} variant="light" />
+                    <SortTh label="Batch" colKey="batch" sort={recSort} onSort={(k, d) => setRecSort((c) => toggleSortState(c, k, d))} variant="light" />
+                    <SortTh label="Supplier" colKey="supplier" sort={recSort} onSort={(k, d) => setRecSort((c) => toggleSortState(c, k, d))} variant="light" />
+                    <SortTh label="Receipt No" colKey="receiptNo" sort={recSort} onSort={(k, d) => setRecSort((c) => toggleSortState(c, k, d))} variant="light" />
+                    <SortTh label="Source File" colKey="name" sort={recSort} onSort={(k, d) => setRecSort((c) => toggleSortState(c, k, d))} variant="light" />
+                    <SortTh label={`Total (${currency})`} colKey="total" sort={recSort} onSort={(k, d) => setRecSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" variant="light" />
+                  </tr>
+                </thead>
+                <tbody>
+                  {sortedReceipts.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-6 text-center text-[var(--muted)]">
+                        No receipts for {periodLabel}.
+                      </td>
+                    </tr>
+                  ) : (
+                    sortedReceipts.map((r, i) => (
+                      <tr key={`${r.batch}-${r.id}-${i}`} className="border-t border-[var(--line)]">
+                        <td className="py-2 px-3 font-mono-num">{r.date || 'â€”'}</td>
+                        <td className="py-2 px-3 text-[var(--muted)]">{r.batch}</td>
+                        <td className="py-2 px-3 font-medium">{r.supplier}</td>
+                        <td className="py-2 px-3 font-mono-num">{r.receiptNo || 'â€”'}</td>
+                        <td className="py-2 px-3 text-[var(--muted)]">{r.name}</td>
+                        <td className="py-2 px-3 text-right font-semibold">{fmtMoney(r.total)}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            )}
+
+            {detailView === 'bank' && (
+              <table className="w-full text-xs border-collapse tabular-nums">
+                <thead className="sticky top-0 bg-[var(--field)] text-[var(--muted)] text-left">
+                  <tr>
+                    <SortTh label="Date" colKey="date" sort={bankSort} onSort={(k, d) => setBankSort((c) => toggleSortState(c, k, d))} variant="light" />
+                    <SortTh label="Batch" colKey="batch" sort={bankSort} onSort={(k, d) => setBankSort((c) => toggleSortState(c, k, d))} variant="light" />
+                    <SortTh label="Category" colKey="category" sort={bankSort} onSort={(k, d) => setBankSort((c) => toggleSortState(c, k, d))} variant="light" />
+                    <SortTh label="Description" colKey="desc" sort={bankSort} onSort={(k, d) => setBankSort((c) => toggleSortState(c, k, d))} variant="light" />
+                    <SortTh label={`Debit (${currency})`} colKey="debit" sort={bankSort} onSort={(k, d) => setBankSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" variant="light" />
+                    <SortTh label={`Credit (${currency})`} colKey="credit" sort={bankSort} onSort={(k, d) => setBankSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" variant="light" />
+                    <SortTh label={`Balance (${currency})`} colKey="balance" sort={bankSort} onSort={(k, d) => setBankSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" variant="light" />
+                  </tr>
+                </thead>
+                <tbody>
+                  {sortedBank.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-6 text-center text-[var(--muted)]">
+                        No bank transactions for {periodLabel}.
+                      </td>
+                    </tr>
+                  ) : (
+                    sortedBank.slice(0, 500).map((b, i) => (
+                      <tr key={i} className="border-t border-[var(--line)]">
+                        <td className="py-2 px-3 font-mono-num">{b.dateIso || 'â€”'}</td>
+                        <td className="py-2 px-3 text-[var(--muted)]">{b.batch}</td>
+                        <td className="py-2 px-3">{b.category || 'â€”'}</td>
+                        <td className="py-2 px-3">{b.description || b.statement}</td>
+                        <td className="py-2 px-3 text-right text-[var(--bad)]">
+                          {b.debit ? fmtMoney(b.debit) : ''}
+                        </td>
+                        <td className="py-2 px-3 text-right text-[var(--ok)]">
+                          {b.credit ? fmtMoney(b.credit) : ''}
+                        </td>
+                        <td className="py-2 px-3 text-right font-semibold">{fmtMoney(b.balance)}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            )}
+
+            {detailView === 'sales' && (
+              <table className="w-full text-xs border-collapse tabular-nums">
+                <thead className="sticky top-0 bg-[var(--field)] text-[var(--muted)] text-left">
+                  <tr>
+                    <SortTh label="Date" colKey="date" sort={salesSort} onSort={(k, d) => setSalesSort((c) => toggleSortState(c, k, d))} variant="light" />
+                    <SortTh label="Batch" colKey="batch" sort={salesSort} onSort={(k, d) => setSalesSort((c) => toggleSortState(c, k, d))} variant="light" />
+                    <SortTh label="Machine" colKey="machine" sort={salesSort} onSort={(k, d) => setSalesSort((c) => toggleSortState(c, k, d))} variant="light" />
+                    <SortTh label="Product" colKey="product" sort={salesSort} onSort={(k, d) => setSalesSort((c) => toggleSortState(c, k, d))} variant="light" />
+                    <th className="py-2 px-3">Category (Report)</th>
+                    <SortTh label="Qty" colKey="qty" sort={salesSort} onSort={(k, d) => setSalesSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" variant="light" />
+                    <SortTh label={`Sales (${currency})`} colKey="sales" sort={salesSort} onSort={(k, d) => setSalesSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" variant="light" />
+                    <SortTh label="Payment" colKey="payment" sort={salesSort} onSort={(k, d) => setSalesSort((c) => toggleSortState(c, k, d))} variant="light" />
+                    <SortTh label="Status" colKey="status" sort={salesSort} onSort={(k, d) => setSalesSort((c) => toggleSortState(c, k, d))} variant="light" />
+                  </tr>
+                </thead>
+                <tbody>
+                  {sortedSales.length === 0 ? (
+                    <tr>
+                      <td colSpan={9} className="py-6 text-center text-[var(--muted)]">
+                        No vending sales for {periodLabel}.
+                      </td>
+                    </tr>
+                  ) : (
+                    sortedSales.slice(0, 500).map((s, i) => {
+                      const catProd = catalogIndex
+                        ? matchCatalogProductForVendingName(
+                            s.product,
+                            scopedData.mergedMappings,
+                            products,
+                            catalogIndex,
+                          )?.product ?? null
+                        : null;
+                      const canonicalName = catProd ? formatCatalogProductLabel(catProd) : s.product;
+                      const cls = classifyReportProductWithCatalog(canonicalName, catProd, reportPrefs);
+                      return (
+                        <tr key={i} className="border-t border-[var(--line)]">
+                          <td className="py-2 px-3 font-mono-num">{s.dateIso || 'â€”'}</td>
+                          <td className="py-2 px-3 text-[var(--muted)]">{s.batch}</td>
+                          <td className="py-2 px-3">{s.machine}</td>
+                          <td className="py-2 px-3">
+                            <div className="font-medium">{canonicalName}</div>
+                            {canonicalName !== s.product && (
+                              <div className="text-[11px] text-[var(--muted)]">
+                                Machine: {s.product}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2 px-3 text-[var(--muted)]">
+                            {cls.group} Â· {cls.subCategory}
+                          </td>
+                          <td className="py-2 px-3 text-right">{s.qty}</td>
+                          <td className="py-2 px-3 text-right font-semibold">{fmtMoney(s.sales)}</td>
+                          <td className="py-2 px-3">{s.payment}</td>
+                          <td className="py-2 px-3">{s.refunded ? 'Refunded' : s.status || 'OK'}</td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            )}
+
+            {detailView === 'batches' && (
+              <table className="w-full text-xs border-collapse tabular-nums">
+                <thead className="sticky top-0 bg-[var(--field)] text-[var(--muted)] text-left">
+                  <tr>
+                    <SortTh label="Label" colKey="label" sort={batchSort} onSort={(k, d) => setBatchSort((c) => toggleSortState(c, k, d))} variant="light" />
+                    <SortTh label="Period" colKey="period" sort={batchSort} onSort={(k, d) => setBatchSort((c) => toggleSortState(c, k, d))} variant="light" />
+                    <SortTh label="Receipts" colKey="receipts" sort={batchSort} onSort={(k, d) => setBatchSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" variant="light" />
+                    <SortTh label="Statements" colKey="statements" sort={batchSort} onSort={(k, d) => setBatchSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" variant="light" />
+                    <SortTh label="Sales" colKey="sales" sort={batchSort} onSort={(k, d) => setBatchSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" variant="light" />
+                    <SortTh label="Archived By" colKey="by" sort={batchSort} onSort={(k, d) => setBatchSort((c) => toggleSortState(c, k, d))} variant="light" />
+                    <SortTh label="Archived At" colKey="at" sort={batchSort} onSort={(k, d) => setBatchSort((c) => toggleSortState(c, k, d))} variant="light" />
+                    <th className="py-2 px-3 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sortedArchives.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="py-6 text-center text-[var(--muted)]">
+                        No archived batches yet. Use â€œArchive to DB &amp; Reset workspaceâ€ above whenever you want to store a completed batch and start fresh.
+                      </td>
+                    </tr>
+                  ) : (
+                    sortedArchives.map((a) => (
+                      <tr key={a.id} className="border-t border-[var(--line)]">
+                        <td className="py-2 px-3 font-semibold">{a.label}</td>
+                        <td className="py-2 px-3 font-mono-num">
+                          {a.periodStart && a.periodEnd
+                            ? `${a.periodStart} â†’ ${a.periodEnd}`
+                            : 'â€”'}
+                        </td>
+                        <td className="py-2 px-3 text-right">{a.receiptsCount}</td>
+                        <td className="py-2 px-3 text-right">{a.statementsCount}</td>
+                        <td className="py-2 px-3 text-right">{a.salesCount}</td>
+                        <td className="py-2 px-3 text-[var(--muted)]">{a.archivedByEmail}</td>
+                        <td className="py-2 px-3 font-mono-num text-[var(--muted)]">
+                          {a.archivedAt.slice(0, 16).replace('T', ' ')}
+                        </td>
+                        <td className="py-2 px-3 text-right">
+                          {canDelete && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (deleteArchiveArmedId === a.id) {
+                                  setDeleteArchiveArmedId(null);
+                                  onDeleteArchive(a.id, a.label);
+                                } else {
+                                  setDeleteArchiveArmedId(a.id);
+                                  setTimeout(
+                                    () => setDeleteArchiveArmedId((cur) => (cur === a.id ? null : cur)),
+                                    4000,
+                                  );
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded oh-btn-danger text-xs cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>{deleteArchiveArmedId === a.id ? 'Confirm delete' : 'Delete'}</span>
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <CategoryOverridesModal
+        open={showCategoryModal}
+        products={vendingAnalytics.allKnownProducts}
+        prefs={reportPrefs}
+        canEdit={canEdit}
+        onClose={() => setShowCategoryModal(false)}
+        onSave={onUpdateReportPrefs}
+      />
+
+      <MonthlyExpensesModal
+        open={showExpenseModal}
+        defaultMonth={periodMode === 'month' ? monthVal : availableMonths[0] || monthVal}
+        availableMonths={availableMonths}
+        machineList={machineList}
+        initialTab={expenseModalTab}
+        cumulativeNetOpProfit={vendingAnalytics.kpis.cumulativeNetOpProfit}
+        prefs={reportPrefs}
+        currency={currency}
+        canEdit={canEdit}
+        onClose={() => setShowExpenseModal(false)}
+        onSave={onUpdateReportPrefs}
+      />
+    </section>
+  );
+};
+
+===== FILE: src/components/ReportVendingAnalyticsSection.tsx =====
+import React, { useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Clock,
+  Cpu,
+  Layers,
+  Package,
+  Search,
+  Tags,
+  TrendingUp,
+  Wallet,
+} from 'lucide-react';
+import type {
+  ProductCategoryGroup,
+  ProductSubCategory,
+  ReportVendingPrefs,
+} from '../types/app';
+import type {
+  ReportVendingAnalytics,
+  StockRiskLevel,
+} from '../services/reportKpiLogic';
+import { fmtMoney } from '../services/storage';
+import {
+  SortTh,
+  cmpNum,
+  cmpText,
+  sortByState,
+  toggleSortState,
+  type SortState,
+} from './TableSort';
+
+export type DrillView = 'products' | 'stock_risk' | 'slow_movers';
+export type TimeChartMode = 'hour' | 'dow';
+
+interface ReportVendingAnalyticsSectionProps {
+  analytics: ReportVendingAnalytics;
+  machineList: string[];
+  machineFilter: string;
+  onChangeMachineFilter: (machine: string) => void;
+  periodLabel: string;
+  currency: string;
+  reportPrefs: ReportVendingPrefs;
+  onOpenCategoryModal: () => void;
+  onOpenExpenseModal: (initialTab?: 'opex' | 'capex') => void;
+  groupFilter?: 'all' | ProductCategoryGroup;
+  onChangeGroupFilter?: (grp: 'all' | ProductCategoryGroup) => void;
+  subCategoryFilter?: ProductSubCategory | 'all';
+  onChangeSubCategoryFilter?: (sub: ProductSubCategory | 'all') => void;
+  productSearch?: string;
+  onChangeProductSearch?: (q: string) => void;
+  drillView?: DrillView;
+  onChangeDrillView?: (view: DrillView) => void;
+  timeChartMode?: TimeChartMode;
+  onChangeTimeChartMode?: (mode: TimeChartMode) => void;
+}
+
+function riskLabel(risk: StockRiskLevel): { text: string; cls: string } {
+  switch (risk) {
+    case 'out':
+      return { text: 'Out of stock', cls: 'text-[var(--bad)] font-semibold' };
+    case 'critical':
+      return { text: 'Critical (<3d)', cls: 'text-[var(--bad)] font-semibold' };
+    case 'low':
+      return { text: 'Low (<7d)', cls: 'text-[var(--warn)] font-semibold' };
+    case 'healthy':
+      return { text: 'Healthy', cls: 'text-[var(--ok)]' };
+    default:
+      return { text: 'Not tracked', cls: 'text-[var(--muted)]' };
+  }
+}
+
+export const ReportVendingAnalyticsSection: React.FC<ReportVendingAnalyticsSectionProps> = ({
+  analytics,
+  machineList,
+  machineFilter,
+  onChangeMachineFilter,
+  periodLabel,
+  currency,
+  onOpenCategoryModal,
+  onOpenExpenseModal,
+  groupFilter: controlledGroupFilter,
+  onChangeGroupFilter,
+  subCategoryFilter: controlledSubFilter,
+  onChangeSubCategoryFilter,
+  productSearch: controlledSearch,
+  onChangeProductSearch,
+  drillView: controlledDrillView,
+  onChangeDrillView,
+  timeChartMode: controlledTimeChartMode,
+  onChangeTimeChartMode,
+}) => {
+  const [internalGroupFilter, setInternalGroupFilter] = useState<'all' | ProductCategoryGroup>('all');
+  const [internalSubFilter, setInternalSubFilter] = useState<ProductSubCategory | 'all'>('all');
+  const [internalSearch, setInternalSearch] = useState('');
+  const [internalDrillView, setInternalDrillView] = useState<DrillView>('products');
+  const [internalTimeMode, setInternalTimeMode] = useState<TimeChartMode>('hour');
+
+  const groupFilter = controlledGroupFilter ?? internalGroupFilter;
+  const setGroupFilter = (val: 'all' | ProductCategoryGroup) => {
+    if (onChangeGroupFilter) onChangeGroupFilter(val);
+    else setInternalGroupFilter(val);
+  };
+
+  const subCategoryFilter = controlledSubFilter ?? internalSubFilter;
+  const setSubCategoryFilter = (
+    val: ProductSubCategory | 'all' | ((cur: ProductSubCategory | 'all') => ProductSubCategory | 'all'),
+  ) => {
+    const resolved = typeof val === 'function' ? val(subCategoryFilter) : val;
+    if (onChangeSubCategoryFilter) onChangeSubCategoryFilter(resolved);
+    else setInternalSubFilter(resolved);
+  };
+
+  const productSearch = controlledSearch ?? internalSearch;
+  const setProductSearch = (val: string) => {
+    if (onChangeProductSearch) onChangeProductSearch(val);
+    else setInternalSearch(val);
+  };
+
+  const drillView = controlledDrillView ?? internalDrillView;
+  const setDrillView = (val: DrillView) => {
+    if (onChangeDrillView) onChangeDrillView(val);
+    else setInternalDrillView(val);
+  };
+
+  const timeChartMode = controlledTimeChartMode ?? internalTimeMode;
+  const setTimeChartMode = (val: TimeChartMode) => {
+    if (onChangeTimeChartMode) onChangeTimeChartMode(val);
+    else setInternalTimeMode(val);
+  };
+
+  const [subSort, setSubSort] = useState<
+    SortState<'group' | 'sub' | 'skus' | 'units' | 'avgPrice' | 'rev' | 'share' | 'cogs' | 'gp' | 'gm'> | null
+  >(null);
+  const [prodSort, setProdSort] = useState<
+    SortState<'product' | 'group' | 'sub' | 'units' | 'avgPrice' | 'rev' | 'unitCost' | 'gp' | 'gm' | 'stock' | 'days'> | null
+  >(null);
+  const [machineSort, setMachineSort] = useState<
+    SortState<'machine' | 'orders' | 'success' | 'units' | 'rev' | 'daily' | 'cashless' | 'gp' | 'gm'> | null
+  >(null);
+
+  const { kpis, categoryGroups, subCategories, products, stockAlerts, slowMovers, machines, hourly, weekday } =
+    analytics;
+
+  const filteredSubCategories = useMemo(() => {
+    const list =
+      groupFilter === 'all'
+        ? subCategories
+        : subCategories.filter((s) => s.group === groupFilter);
+    return sortByState(list, subSort, {
+      group: (a, b) => cmpText(a.group, b.group),
+      sub: (a, b) => cmpText(a.subCategory, b.subCategory),
+      skus: (a, b) => cmpNum(a.skuCount, b.skuCount),
+      units: (a, b) => cmpNum(a.unitsSold, b.unitsSold),
+      avgPrice: (a, b) => cmpNum(a.avgPrice, b.avgPrice),
+      rev: (a, b) => cmpNum(a.revenue, b.revenue),
+      share: (a, b) => cmpNum(a.revenueSharePct, b.revenueSharePct),
+      cogs: (a, b) => cmpNum(a.cogs, b.cogs),
+      gp: (a, b) => cmpNum(a.grossProfit, b.grossProfit),
+      gm: (a, b) => cmpNum(a.grossMarginPct, b.grossMarginPct),
+    });
+  }, [subCategories, groupFilter, subSort]);
+
+  const filteredProducts = useMemo(() => {
+    const q = productSearch.trim().toLowerCase();
+    const list = products.filter((p) => {
+      if (groupFilter !== 'all' && p.group !== groupFilter) return false;
+      if (subCategoryFilter !== 'all' && p.subCategory !== subCategoryFilter) return false;
+      if (
+        q &&
+        !p.product.toLowerCase().includes(q) &&
+        !p.subCategory.toLowerCase().includes(q) &&
+        !p.group.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+    return sortByState(list, prodSort, {
+      product: (a, b) => cmpText(a.product, b.product),
+      group: (a, b) => cmpText(a.group, b.group),
+      sub: (a, b) => cmpText(a.subCategory, b.subCategory),
+      units: (a, b) => cmpNum(a.unitsSold, b.unitsSold),
+      avgPrice: (a, b) => cmpNum(a.avgPrice, b.avgPrice),
+      rev: (a, b) => cmpNum(a.revenue, b.revenue),
+      unitCost: (a, b) => cmpNum(a.unitCost ?? -1, b.unitCost ?? -1),
+      gp: (a, b) => cmpNum(a.grossProfit, b.grossProfit),
+      gm: (a, b) => cmpNum(a.grossMarginPct ?? -999, b.grossMarginPct ?? -999),
+      stock: (a, b) => cmpNum(a.inStock ?? -999, b.inStock ?? -999),
+      days: (a, b) => cmpNum(a.daysRemaining ?? 9999, b.daysRemaining ?? 9999),
+    });
+  }, [products, groupFilter, subCategoryFilter, productSearch, prodSort]);
+
+  const sortedMachines = useMemo(
+    () =>
+      sortByState(machines, machineSort, {
+        machine: (a, b) => cmpText(a.machine, b.machine),
+        orders: (a, b) => cmpNum(a.validOrders, b.validOrders),
+        success: (a, b) => cmpNum(a.successRatePct, b.successRatePct),
+        units: (a, b) => cmpNum(a.unitsSold, b.unitsSold),
+        rev: (a, b) => cmpNum(a.revenue, b.revenue),
+        daily: (a, b) => cmpNum(a.dailyAvgRevenue, b.dailyAvgRevenue),
+        cashless: (a, b) => cmpNum(a.cashlessPct, b.cashlessPct),
+        gp: (a, b) => cmpNum(a.grossProfit, b.grossProfit),
+        gm: (a, b) => cmpNum(a.grossMarginPct, b.grossMarginPct),
+      }),
+    [machines, machineSort],
+  );
+
+  const drinkRow = categoryGroups.find((g) => g.group === 'Drink');
+  const foodRow = categoryGroups.find((g) => g.group === 'Food & Snacks');
+  const otherRow = categoryGroups.find((g) => g.group === 'Other');
+
+  const timeSeries = timeChartMode === 'hour' ? hourly : weekday;
+  const maxTimeRev = Math.max(1, ...timeSeries.map((t) => t.revenue));
+
+  return (
+    <div className="space-y-5">
+      {/* Section Header & Report-Only Controls */}
+      <div className="oh-panel rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="font-display text-sm font-bold flex items-center gap-2">
+            <TrendingUp className="w-4 h-4 text-[var(--accent)]" />
+            <span>Vending Machine KPIs &amp; Product Category Analytics</span>
+          </h2>
+          <p className="text-xs text-[var(--muted)] mt-0.5">
+            Report-only metrics for <span className="font-medium text-[var(--ink)]">{periodLabel}</span> Â· Reconciles unit COGS, vend health, cashless payout match, and Drink / Food &amp; Snacks margins.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {machineList.length > 1 && (
+            <select
+              value={machineFilter}
+              onChange={(e) => onChangeMachineFilter(e.target.value)}
+              aria-label="Filter vending KPIs by machine"
+              className="px-2.5 py-1.5 rounded-lg oh-field text-xs"
+            >
+              <option value="all">All Machines ({machineList.length})</option>
+              {machineList.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </select>
+          )}
+
+          <button
+            type="button"
+            onClick={onOpenCategoryModal}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg oh-btn-alt text-xs cursor-pointer"
+          >
+            <Tags className="w-3.5 h-3.5 text-[var(--accent)]" />
+            <span>
+              Manage Categories
+              {kpis.uncategorizedProductCount > 0
+                ? ` (${kpis.uncategorizedProductCount} unassigned)`
+                : ''}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenExpenseModal('opex')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg oh-btn-alt text-xs cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Wallet className="w-3.5 h-3.5 text-[var(--accent)]" />
+            <span>
+              OPEX &amp; CAPEX
+              {kpis.operatingExpensesTotal > 0 || kpis.totalCapexInvested > 0
+                ? ` (${currency} ${fmtMoney(kpis.operatingExpensesTotal)} / ${fmtMoney(kpis.totalCapexInvested)})`
+                : ''}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      {!kpis.hasSales ? (
+        <div className="oh-panel rounded-xl p-6 text-center space-y-2">
+          <div className="text-sm font-semibold">No Vending Sales Found in {periodLabel}</div>
+          <p className="text-xs text-[var(--muted)] max-w-xl mx-auto">
+            Switch the period filter above or load vending machine CSV sales to view daily averages, Drink vs. Food &amp; Snacks category performance, unit gross margins, and machine rankings. You can still record upfront CAPEX or monthly OPEX using the OPEX &amp; CAPEX button above.
+          </p>
+        </div>
+      ) : (
+        <>
+          {/* 4-Pillar Vending KPI Grid */}
+          <div data-pdf-block="vending-kpis" className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+            {/* Pillar 1: Sales & Productivity */}
+            <div className="oh-panel rounded-xl p-4 space-y-2.5">
+              <div className="flex items-center justify-between text-xs text-[var(--muted)]">
+                <span className="font-semibold uppercase tracking-wide text-[11px]">
+                  Sales &amp; Velocity
+                </span>
+                <span className="font-mono-num">{kpis.activeDays} active day(s)</span>
+              </div>
+              <div>
+                <div className="text-xl font-bold font-mono-num">
+                  {currency} {fmtMoney(kpis.dailyAvgRevenue)}
+                  <span className="text-xs font-normal text-[var(--muted)]"> / day</span>
+                </div>
+                <div className="text-xs text-[var(--muted)] font-mono-num mt-0.5">
+                  {kpis.dailyAvgUnits} units/day Â· ATV {currency} {fmtMoney(kpis.avgTransactionValue)}
+                </div>
+              </div>
+              <div className="pt-2 border-t border-[var(--line)] flex items-center justify-between text-xs">
+                <span className="text-[var(--muted)]">Cashless vs Cash</span>
+                <span className="font-mono-num font-medium">
+                  {kpis.cashlessMixPct.toFixed(1)}% QR/Card Â·{' '}
+                  {(100 - kpis.cashlessMixPct).toFixed(1)}% Cash
+                </span>
+              </div>
+            </div>
+
+            {/* Pillar 2: True Product Profitability */}
+            <div className="oh-panel rounded-xl p-4 space-y-2.5">
+              <div className="flex items-center justify-between text-xs text-[var(--muted)]">
+                <span className="font-semibold uppercase tracking-wide text-[11px]">
+                  True Gross &amp; Net Profit
+                </span>
+                <span className="font-mono-num">
+                  Margin {kpis.grossMarginPct.toFixed(1)}%
+                </span>
+              </div>
+              <div>
+                <div
+                  className={`text-xl font-bold font-mono-num ${
+                    kpis.grossProfit >= 0 ? 'text-[var(--ok)]' : 'text-[var(--bad)]'
+                  }`}
+                >
+                  {currency} {fmtMoney(kpis.grossProfit)}
+                  <span className="text-xs font-normal text-[var(--muted)]"> gross</span>
+                </div>
+                <div className="text-xs text-[var(--muted)] font-mono-num mt-0.5">
+                  COGS {currency} {fmtMoney(kpis.reconciledCogs)} ({kpis.cogsReceiptMatchedPct.toFixed(0)}% purchase cost)
+                </div>
+              </div>
+              <div className="pt-2 border-t border-[var(--line)] flex items-center justify-between text-xs">
+                <span className="text-[var(--muted)]">
+                  Net Profit ({kpis.operatingExpensesTotal > 0 ? 'after opex' : 'opex 0'})
+                </span>
+                <span
+                  className={`font-mono-num font-semibold ${
+                    kpis.netProfit >= 0 ? 'text-[var(--ok)]' : 'text-[var(--bad)]'
+                  }`}
+                >
+                  {currency} {fmtMoney(kpis.netProfit)} ({kpis.netMarginPct.toFixed(1)}%)
+                </span>
+              </div>
+            </div>
+
+            {/* Pillar 3: Machine Health & Leakage */}
+            <div className="oh-panel rounded-xl p-4 space-y-2.5">
+              <div className="flex items-center justify-between text-xs text-[var(--muted)]">
+                <span className="font-semibold uppercase tracking-wide text-[11px]">
+                  Machine Health &amp; Leakage
+                </span>
+                <span className="font-mono-num">
+                  {kpis.validOrderCount}/{kpis.totalAttemptedOrders} orders
+                </span>
+              </div>
+              <div>
+                <div
+                  className={`text-xl font-bold font-mono-num ${
+                    kpis.vendSuccessRatePct >= 97
+                      ? 'text-[var(--ok)]'
+                      : kpis.vendSuccessRatePct >= 92
+                        ? 'text-[var(--warn)]'
+                        : 'text-[var(--bad)]'
+                  }`}
+                >
+                  {kpis.vendSuccessRatePct.toFixed(1)}%
+                  <span className="text-xs font-normal text-[var(--muted)]"> vend success</span>
+                </div>
+                <div className="text-xs text-[var(--muted)] font-mono-num mt-0.5">
+                  {kpis.failedOrderCount} failed ({currency} {fmtMoney(kpis.failedAmount)})
+                </div>
+              </div>
+              <div className="pt-2 border-t border-[var(--line)] flex items-center justify-between text-xs">
+                <span className="text-[var(--muted)]">Unrefunded / Refunded</span>
+                <span className="font-mono-num">
+                  <span className={kpis.unrefundedCount > 0 ? 'text-[var(--bad)] font-semibold' : ''}>
+                    {kpis.unrefundedCount} ({fmtMoney(kpis.unrefundedAmount)})
+                  </span>
+                  {' Â· '}
+                  {kpis.refundedCount} ref.
+                </span>
+              </div>
+            </div>
+
+            {/* Pillar 4: Bank Cashless Match & Inventory Health */}
+            <div className="oh-panel rounded-xl p-4 space-y-2.5">
+              <div className="flex items-center justify-between text-xs text-[var(--muted)]">
+                <span className="font-semibold uppercase tracking-wide text-[11px]">
+                  Cashless &amp; Stock Risk
+                </span>
+                <span className="font-mono-num">{kpis.totalTrackedSkus} tracked SKUs</span>
+              </div>
+              <div>
+                <div className="text-xl font-bold font-mono-num">
+                  {currency} {fmtMoney(kpis.cashlessBankVariance)}
+                  <span className="text-xs font-normal text-[var(--muted)]"> payout diff</span>
+                </div>
+                <div className="text-xs text-[var(--muted)] font-mono-num mt-0.5">
+                  Bank QR {fmtMoney(kpis.bankCashlessCredits)} vs Vend {fmtMoney(kpis.cashlessRevenue)}
+                </div>
+              </div>
+              <div className="pt-2 border-t border-[var(--line)] flex items-center justify-between text-xs">
+                <span className="text-[var(--muted)]">Stockout &amp; Count Var.</span>
+                <span className="font-mono-num">
+                  <span
+                    className={
+                      kpis.outOfStockCount + kpis.criticalStockCount > 0
+                        ? 'text-[var(--bad)] font-semibold'
+                        : kpis.lowStockCount > 0
+                          ? 'text-[var(--warn)] font-semibold'
+                          : 'text-[var(--ok)]'
+                    }
+                  >
+                    {kpis.outOfStockCount} out / {kpis.criticalStockCount + kpis.lowStockCount} low
+                  </span>
+                  {kpis.countedSkusCount > 0 && (
+                    <span className="text-[var(--muted)]">
+                      {' '}Â· {kpis.totalVarianceUnits >= 0 ? '+' : ''}
+                      {kpis.totalVarianceUnits}u
+                    </span>
+                  )}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* OPEX Breakdown & CAPEX / ROI Payback Progress */}
+          <div data-pdf-block="opex-capex-roi" className="oh-panel rounded-xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[var(--line)]">
+              <div>
+                <h3 className="font-display text-sm font-semibold flex items-center gap-2">
+                  <Wallet className="w-4 h-4 text-[var(--accent)]" />
+                  <span>Operating Costs (OPEX) &amp; Machine ROI Payback (CAPEX)</span>
+                </h3>
+                <p className="text-xs text-[var(--muted)] mt-0.5 tabular-nums">
+                  Period OPEX: <strong className="text-[var(--ink)]">{currency} {fmtMoney(kpis.operatingExpensesTotal)}</strong>
+                  {' Â· '}Rent {fmtMoney(kpis.operatingExpensesBreakdown.rent)}
+                  {' Â· '}Electric {fmtMoney(kpis.operatingExpensesBreakdown.electricity)}
+                  {' Â· '}SIM/Tech {fmtMoney(kpis.operatingExpensesBreakdown.telemetry)}
+                  {' Â· '}Transport {fmtMoney(kpis.operatingExpensesBreakdown.restockTransport)}
+                  {' Â· '}Other {fmtMoney(kpis.operatingExpensesBreakdown.other)}
+                  {' Â· '}Staff hours: {currency} 0.00 (absorbed)
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onOpenExpenseModal('opex')}
+                  className="px-2.5 py-1 rounded-lg oh-btn-alt text-xs cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  Edit OPEX
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenExpenseModal('capex')}
+                  className="px-2.5 py-1 rounded-lg oh-btn-alt text-xs cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  {kpis.totalCapexInvested > 0 ? 'Manage CAPEX' : 'Add Machine CAPEX'}
+                </button>
+              </div>
+            </div>
+
+            {kpis.totalCapexInvested > 0 ? (
+              <div className="space-y-3">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs tabular-nums">
+                  <div>
+                    <div className="text-[11px] text-[var(--muted)]">
+                      Total CAPEX Invested ({kpis.capexItemCount})
+                    </div>
+                    <div className="text-base font-bold font-mono-num mt-0.5">
+                      {currency} {fmtMoney(kpis.totalCapexInvested)}
+                    </div>
+                    {kpis.periodCapexTotal > 0 && (
+                      <div className="text-[11px] text-[var(--muted)] font-mono-num">
+                        In period: {currency} {fmtMoney(kpis.periodCapexTotal)}
+                      </div>
+                    )}
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-[var(--muted)]">
+                      Cumulative Net Profit ({kpis.cumulativeActiveMonths} mo)
+                    </div>
+                    <div
+                      className={`text-base font-bold font-mono-num mt-0.5 ${
+                        kpis.cumulativeNetOpProfit >= 0 ? 'text-[var(--ok)]' : 'text-[var(--bad)]'
+                      }`}
+                    >
+                      {currency} {fmtMoney(kpis.cumulativeNetOpProfit)}
+                    </div>
+                    <div className="text-[11px] text-[var(--muted)] font-mono-num">
+                      Avg {currency} {fmtMoney(kpis.avgMonthlyNetOpProfit)}/mo
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-[var(--muted)]">Remaining to Break-Even</div>
+                    <div
+                      className={`text-base font-bold font-mono-num mt-0.5 ${
+                        kpis.roiBreakEvenReached ? 'text-[var(--ok)]' : ''
+                      }`}
+                    >
+                      {kpis.roiBreakEvenReached
+                        ? `${currency} 0.00 (ROI Reached)`
+                        : `${currency} ${fmtMoney(kpis.roiRemainingAmount)}`}
+                    </div>
+                    <div className="text-[11px] text-[var(--muted)] font-mono-num">
+                      {kpis.roiRecoveredPct.toFixed(1)}% capital recovered
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-[var(--muted)]">Projected ROI Payback</div>
+                    <div className="text-base font-bold font-mono-num mt-0.5">
+                      {kpis.roiBreakEvenReached
+                        ? 'Paid Back'
+                        : kpis.estimatedMonthsToRoi != null
+                          ? `~${kpis.estimatedMonthsToRoi.toFixed(1)} mo left`
+                          : 'Needs positive net/mo'}
+                    </div>
+                    <div className="text-[11px] text-[var(--muted)] font-mono-num">
+                      {kpis.roiBreakEvenReached
+                        ? 'Cumulative profit covers CAPEX'
+                        : kpis.estimatedRoiMonth
+                          ? `Est. target: ${kpis.estimatedRoiMonth}`
+                          : 'Add monthly sales & OPEX'}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="h-2.5 rounded-full bg-[var(--line)] overflow-hidden">
+                    <div
+                      style={{ width: `${Math.min(100, Math.max(0, kpis.roiRecoveredPct))}%` }}
+                      className={`h-full transition-all ${
+                        kpis.roiBreakEvenReached ? 'bg-[var(--ok)]' : 'bg-[var(--accent)]'
+                      }`}
+                    />
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted)]">
+                <span>
+                  No machine purchase CAPEX recorded yet. Add your machine cost, installation, or deposit to track monthly ROI break-even.
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Drink vs Food & Snacks Category Breakdown */}
+          <div data-pdf-block="category-breakdown" className="oh-panel rounded-xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="font-display text-sm font-semibold flex items-center gap-2">
+                  <Layers className="w-4 h-4 text-[var(--accent)]" />
+                  <span>Drink vs. Food &amp; Snacks Category Performance</span>
+                </h3>
+                <p className="text-xs text-[var(--muted)] mt-0.5">
+                  Revenue share, units sold, and gross margin by product category. Click any sub-category row to filter the SKU table below.
+                </p>
+              </div>
+
+              <div className="inline-flex rounded-lg border border-[var(--line)] overflow-hidden text-xs">
+                {(['all', 'Drink', 'Food & Snacks', 'Other'] as const).map((grp) => (
+                  <button
+                    key={grp}
+                    type="button"
+                    onClick={() => {
+                      setGroupFilter(grp);
+                      setSubCategoryFilter('all');
+                    }}
+                    className={`px-3 py-1.5 cursor-pointer ${
+                      groupFilter === grp
+                        ? 'bg-[var(--accent)] text-[var(--accent-ink)] font-semibold'
+                        : 'bg-[var(--panel)] text-[var(--muted)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    {grp === 'all' ? 'All Groups' : grp}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Horizontal Group Split Bar + Top Group Summary */}
+            <div className="p-4 border-b border-[var(--line)] bg-[var(--field)]/30 space-y-3">
+              <div className="h-3 rounded-full overflow-hidden flex bg-[var(--line)]">
+                {(drinkRow?.revenueSharePct || 0) > 0 && (
+                  <div
+                    style={{ width: `${drinkRow!.revenueSharePct}%` }}
+                    className="bg-[var(--accent)] transition-all"
+                    title={`Drink: ${drinkRow!.revenueSharePct.toFixed(1)}%`}
+                  />
+                )}
+                {(foodRow?.revenueSharePct || 0) > 0 && (
+                  <div
+                    style={{ width: `${foodRow!.revenueSharePct}%` }}
+                    className="bg-[var(--ok)] transition-all"
+                    title={`Food & Snacks: ${foodRow!.revenueSharePct.toFixed(1)}%`}
+                  />
+                )}
+                {(otherRow?.revenueSharePct || 0) > 0 && (
+                  <div
+                    style={{ width: `${otherRow!.revenueSharePct}%` }}
+                    className="bg-[var(--warn)] transition-all"
+                    title={`Other: ${otherRow!.revenueSharePct.toFixed(1)}%`}
+                  />
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {[
+                  { row: drinkRow, dotCls: 'bg-[var(--accent)]', label: 'Drink' },
+                  { row: foodRow, dotCls: 'bg-[var(--ok)]', label: 'Food & Snacks' },
+                  { row: otherRow, dotCls: 'bg-[var(--warn)]', label: 'Other / Uncategorized' },
+                ].map(({ row, dotCls, label }) => {
+                  const rev = row?.revenue || 0;
+                  const share = row?.revenueSharePct || 0;
+                  const units = row?.unitsSold || 0;
+                  const gp = row?.grossProfit || 0;
+                  const gm = row?.grossMarginPct || 0;
+                  const skus = row?.skuCount || 0;
+                  return (
+                    <div
+                      key={label}
+                      className="rounded-lg border border-[var(--line)] bg-[var(--panel)] p-3 flex flex-col gap-1"
+                    >
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="inline-flex items-center gap-1.5 font-semibold">
+                          <span className={`w-2.5 h-2.5 rounded-sm ${dotCls}`} />
+                          {label}
+                        </span>
+                        <span className="font-mono-num text-[var(--muted)]">
+                          {share.toFixed(1)}% share Â· {skus} SKU(s)
+                        </span>
+                      </div>
+                      <div className="flex items-baseline justify-between mt-1">
+                        <span className="text-base font-bold font-mono-num">
+                          {currency} {fmtMoney(rev)}
+                        </span>
+                        <span className="text-xs font-mono-num text-[var(--muted)]">
+                          {units} units
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono-num text-[var(--muted)] flex items-center justify-between">
+                        <span>Gross profit: {currency} {fmtMoney(gp)}</span>
+                        <span className={gm >= 25 ? 'text-[var(--ok)] font-medium' : ''}>
+                          {gm.toFixed(1)}% margin
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Sub-Category Performance Table */}
+            <div className="overflow-auto">
+              <table className="w-full text-xs border-collapse tabular-nums">
+                <thead className="bg-[var(--accent2)] text-white text-left">
+                  <tr>
+                    <SortTh label="Group" colKey="group" sort={subSort} onSort={(k, d) => setSubSort((c) => toggleSortState(c, k, d))} />
+                    <SortTh label="Sub-Category" colKey="sub" sort={subSort} onSort={(k, d) => setSubSort((c) => toggleSortState(c, k, d))} />
+                    <SortTh label="SKUs" colKey="skus" sort={subSort} onSort={(k, d) => setSubSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" />
+                    <SortTh label="Units Sold" colKey="units" sort={subSort} onSort={(k, d) => setSubSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" />
+                    <SortTh label={`Avg Price (${currency})`} colKey="avgPrice" sort={subSort} onSort={(k, d) => setSubSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" />
+                    <SortTh label={`Revenue (${currency})`} colKey="rev" sort={subSort} onSort={(k, d) => setSubSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" />
+                    <SortTh label="Share %" colKey="share" sort={subSort} onSort={(k, d) => setSubSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" />
+                    <SortTh label={`COGS (${currency})`} colKey="cogs" sort={subSort} onSort={(k, d) => setSubSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" />
+                    <SortTh label={`Gross Profit (${currency})`} colKey="gp" sort={subSort} onSort={(k, d) => setSubSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" />
+                    <SortTh label="Margin %" colKey="gm" sort={subSort} onSort={(k, d) => setSubSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" />
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredSubCategories.length === 0 ? (
+                    <tr>
+                      <td colSpan={10} className="py-6 text-center text-[var(--muted)]">
+                        No sub-category sales found for this filter.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredSubCategories.map((sc) => {
+                      const active = subCategoryFilter === sc.subCategory;
+                      return (
+                        <tr
+                          key={`${sc.group}-${sc.subCategory}`}
+                          onClick={() => {
+                            setSubCategoryFilter((cur) =>
+                              cur === sc.subCategory ? 'all' : sc.subCategory,
+                            );
+                            setDrillView('products');
+                          }}
+                          className={`border-b border-[var(--line)] cursor-pointer ${
+                            active ? 'bg-[var(--accent)]/10 font-medium' : 'hover:bg-[var(--field)]'
+                          }`}
+                        >
+                          <td className="py-2 px-3">
+                            <span
+                              className={
+                                sc.group === 'Drink'
+                                  ? 'text-[var(--accent)] font-medium'
+                                  : sc.group === 'Food & Snacks'
+                                    ? 'text-[var(--ok)] font-medium'
+                                    : 'text-[var(--warn)] font-medium'
+                              }
+                            >
+                              {sc.group}
+                            </span>
+                          </td>
+                          <td className="py-2 px-3 font-medium">
+                            {sc.subCategory}
+                            {active && (
+                              <span className="ml-1.5 px-1.5 py-0.5 rounded bg-[var(--accent)] text-[var(--accent-ink)] text-[10px]">
+                                Filtered
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2 px-3 text-right">{sc.skuCount}</td>
+                          <td className="py-2 px-3 text-right">{sc.unitsSold}</td>
+                          <td className="py-2 px-3 text-right">{fmtMoney(sc.avgPrice)}</td>
+                          <td className="py-2 px-3 text-right font-semibold">{fmtMoney(sc.revenue)}</td>
+                          <td className="py-2 px-3 text-right text-[var(--muted)]">
+                            {sc.revenueSharePct.toFixed(1)}%
+                          </td>
+                          <td className="py-2 px-3 text-right text-[var(--muted)]">
+                            {fmtMoney(sc.cogs)}
+                          </td>
+                          <td
+                            className={`py-2 px-3 text-right font-semibold ${
+                              sc.grossProfit >= 0 ? 'text-[var(--ok)]' : 'text-[var(--bad)]'
+                            }`}
+                          >
+                            {fmtMoney(sc.grossProfit)}
+                          </td>
+                          <td className="py-2 px-3 text-right font-semibold">
+                            {sc.grossMarginPct.toFixed(1)}%
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Machine Leaderboard + Peak Hour / Day-of-Week Chart */}
+          <div data-pdf-block="machines-timing" className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* Machine Ranking */}
+            <div className="oh-panel rounded-xl overflow-hidden flex flex-col">
+              <div className="px-4 py-3 border-b border-[var(--line)] flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-display text-sm font-semibold flex items-center gap-2">
+                    <Cpu className="w-4 h-4 text-[var(--accent)]" />
+                    <span>Machine Ranking &amp; Health</span>
+                  </h3>
+                  <p className="text-xs text-[var(--muted)] mt-0.5">
+                    Sales velocity, cashless mix, vend reliability, and gross margin per machine.
+                  </p>
+                </div>
+              </div>
+              <div className="overflow-auto flex-1">
+                <table className="w-full text-xs border-collapse tabular-nums">
+                  <thead className="bg-[var(--field)] text-[var(--muted)] text-left">
+                    <tr>
+                      <SortTh label="Machine" colKey="machine" sort={machineSort} onSort={(k, d) => setMachineSort((c) => toggleSortState(c, k, d))} variant="light" />
+                      <SortTh label="Orders" colKey="orders" sort={machineSort} onSort={(k, d) => setMachineSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" variant="light" />
+                      <SortTh label="Success" colKey="success" sort={machineSort} onSort={(k, d) => setMachineSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" variant="light" />
+                      <SortTh label={`Revenue (${currency})`} colKey="rev" sort={machineSort} onSort={(k, d) => setMachineSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" variant="light" />
+                      <SortTh label="Daily Avg" colKey="daily" sort={machineSort} onSort={(k, d) => setMachineSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" variant="light" />
+                      <SortTh label="Cashless" colKey="cashless" sort={machineSort} onSort={(k, d) => setMachineSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" variant="light" />
+                      <SortTh label="Margin" colKey="gm" sort={machineSort} onSort={(k, d) => setMachineSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" variant="light" />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {sortedMachines.map((m) => (
+                      <tr key={m.machine} className="border-t border-[var(--line)] hover:bg-[var(--field)]/50">
+                        <td className="py-2 px-3 font-medium">
+                          <div>{m.machine}</div>
+                          <div className="h-1.5 w-24 rounded-full bg-[var(--line)] overflow-hidden mt-1">
+                            <div
+                              style={{ width: `${Math.min(100, m.revenueSharePct)}%` }}
+                              className="h-full bg-[var(--accent)]"
+                            />
+                          </div>
+                        </td>
+                        <td className="py-2 px-3 text-right">
+                          {m.validOrders}
+                          {m.failedOrders > 0 && (
+                            <span className="text-[var(--bad)]"> ({m.failedOrders}F)</span>
+                          )}
+                        </td>
+                        <td
+                          className={`py-2 px-3 text-right font-medium ${
+                            m.successRatePct >= 97
+                              ? 'text-[var(--ok)]'
+                              : m.successRatePct >= 92
+                                ? 'text-[var(--warn)]'
+                                : 'text-[var(--bad)]'
+                          }`}
+                        >
+                          {m.successRatePct.toFixed(1)}%
+                        </td>
+                        <td className="py-2 px-3 text-right font-semibold">{fmtMoney(m.revenue)}</td>
+                        <td className="py-2 px-3 text-right text-[var(--muted)]">
+                          {fmtMoney(m.dailyAvgRevenue)}
+                        </td>
+                        <td className="py-2 px-3 text-right">{m.cashlessPct.toFixed(0)}%</td>
+                        <td className="py-2 px-3 text-right font-semibold">
+                          {m.grossMarginPct.toFixed(1)}%
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Hourly & Day-of-Week Chart */}
+            <div className="oh-panel rounded-xl p-4 flex flex-col justify-between gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-display text-sm font-semibold flex items-center gap-2">
+                    <Clock className="w-4 h-4 text-[var(--accent)]" />
+                    <span>Sales Timing &amp; Restock Window</span>
+                  </h3>
+                  <p className="text-xs text-[var(--muted)] mt-0.5 font-mono-num">
+                    {kpis.peakHour
+                      ? `Peak hour: ${kpis.peakHour.label} (${currency} ${fmtMoney(kpis.peakHour.revenue)})`
+                      : 'Peak hour: â€”'}
+                    {kpis.bestDow
+                      ? ` Â· Best day: ${kpis.bestDow.label} (${currency} ${fmtMoney(kpis.bestDow.revenue)})`
+                      : ''}
+                  </p>
+                </div>
+                <div className="inline-flex rounded-lg border border-[var(--line)] overflow-hidden text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setTimeChartMode('hour')}
+                    className={`px-2.5 py-1 cursor-pointer ${
+                      timeChartMode === 'hour'
+                        ? 'bg-[var(--accent)] text-[var(--accent-ink)] font-semibold'
+                        : 'bg-[var(--panel)] text-[var(--muted)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    By Hour
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTimeChartMode('dow')}
+                    className={`px-2.5 py-1 cursor-pointer ${
+                      timeChartMode === 'dow'
+                        ? 'bg-[var(--accent)] text-[var(--accent-ink)] font-semibold'
+                        : 'bg-[var(--panel)] text-[var(--muted)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    By Weekday
+                  </button>
+                </div>
+              </div>
+
+              {(() => {
+                const w = 520;
+                const h = 154;
+                const padL = 10;
+                const padR = 10;
+                const padT = 12;
+                const padB = 24;
+                const plotW = w - padL - padR;
+                const plotH = h - padT - padB;
+                const slotW = plotW / timeSeries.length;
+                const barW = Math.max(8, Math.min(34, slotW - 4));
+                const peakKey =
+                  timeChartMode === 'hour' ? kpis.peakHour?.key : kpis.bestDow?.key;
+
+                return (
+                  <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-auto max-h-[180px] block">
+                    <line
+                      x1={padL}
+                      y1={h - padB}
+                      x2={w - padR}
+                      y2={h - padB}
+                      stroke="var(--line)"
+                    />
+                    {timeSeries.map((bucket, idx) => {
+                      const bh = bucket.revenue > 0 ? Math.max(3, (plotH * bucket.revenue) / maxTimeRev) : 0;
+                      const bx = padL + idx * slotW + (slotW - barW) / 2;
+                      const by = h - padB - bh;
+                      const isPeak = peakKey === bucket.key && bucket.revenue > 0;
+                      const showLabel =
+                        timeChartMode === 'dow' || idx % 3 === 0 || isPeak;
+                      return (
+                        <g key={bucket.key}>
+                          <rect
+                            x={bx}
+                            y={by}
+                            width={barW}
+                            height={bh}
+                            rx={2}
+                            fill={isPeak ? 'var(--ok)' : 'var(--accent)'}
+                            opacity={isPeak ? 1 : 0.78}
+                          >
+                            <title>
+                              {bucket.label}: {currency} {fmtMoney(bucket.revenue)} ({bucket.units} units Â· {bucket.orders} orders)
+                            </title>
+                          </rect>
+                          {showLabel && (
+                            <text
+                              x={padL + idx * slotW + slotW / 2}
+                              y={h - 7}
+                              textAnchor="middle"
+                              fontSize={timeChartMode === 'hour' ? 9 : 10}
+                              fontWeight={isPeak ? 'bold' : 'normal'}
+                              fill={isPeak ? 'var(--ok)' : 'var(--muted)'}
+                            >
+                              {timeChartMode === 'hour'
+                                ? String(bucket.key).padStart(2, '0')
+                                : bucket.label}
+                            </text>
+                          )}
+                        </g>
+                      );
+                    })}
+                  </svg>
+                );
+              })()}
+            </div>
+          </div>
+
+          {/* Product Profitability / Stockout Risk / Slow Movers Drilldown */}
+          <div data-pdf-block="drilldown" className="oh-panel rounded-xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    ['products', `Product Profitability (${filteredProducts.length})`],
+                    ['stock_risk', `Stockout Risk (${stockAlerts.length})`],
+                    ['slow_movers', `Slow Movers (${slowMovers.length})`],
+                  ] as [DrillView, string][]
+                ).map(([k, lbl]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => setDrillView(k)}
+                    className={`px-3 py-1.5 rounded-lg text-xs cursor-pointer ${
+                      drillView === k
+                        ? 'bg-[var(--accent)] text-[var(--accent-ink)] font-semibold'
+                        : 'text-[var(--muted)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+                {subCategoryFilter !== 'all' && (
+                  <button
+                    type="button"
+                    onClick={() => setSubCategoryFilter('all')}
+                    className="ml-1 px-2 py-1 rounded-md border border-[var(--accent)] text-[var(--accent)] text-[11px] font-medium cursor-pointer"
+                  >
+                    Sub-category: {subCategoryFilter} Ã—
+                  </button>
+                )}
+              </div>
+
+              {drillView === 'products' && (
+                <div className="relative min-w-[210px]">
+                  <Search className="w-3.5 h-3.5 text-[var(--muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={productSearch}
+                    onChange={(e) => setProductSearch(e.target.value)}
+                    placeholder="Search SKU or categoryâ€¦"
+                    className="w-full pl-8 pr-3 py-1.5 rounded-lg oh-field text-xs"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="overflow-auto max-h-[440px] pdf-unscroll">
+              {drillView === 'products' && (
+                <table className="w-full text-xs border-collapse tabular-nums">
+                  <thead className="sticky top-0 bg-[var(--field)] text-[var(--muted)] text-left">
+                    <tr>
+                      <SortTh label="Product" colKey="product" sort={prodSort} onSort={(k, d) => setProdSort((c) => toggleSortState(c, k, d))} variant="light" />
+                      <SortTh label="Group" colKey="group" sort={prodSort} onSort={(k, d) => setProdSort((c) => toggleSortState(c, k, d))} variant="light" />
+                      <SortTh label="Sub-Category" colKey="sub" sort={prodSort} onSort={(k, d) => setProdSort((c) => toggleSortState(c, k, d))} variant="light" />
+                      <SortTh label="Units" colKey="units" sort={prodSort} onSort={(k, d) => setProdSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" variant="light" />
+                      <SortTh label={`Price`} colKey="avgPrice" sort={prodSort} onSort={(k, d) => setProdSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" variant="light" />
+                      <SortTh label={`Revenue`} colKey="rev" sort={prodSort} onSort={(k, d) => setProdSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" variant="light" />
+                      <SortTh label="Unit Cost" colKey="unitCost" sort={prodSort} onSort={(k, d) => setProdSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" variant="light" />
+                      <SortTh label="Gross Profit" colKey="gp" sort={prodSort} onSort={(k, d) => setProdSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" variant="light" />
+                      <SortTh label="Margin %" colKey="gm" sort={prodSort} onSort={(k, d) => setProdSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" variant="light" />
+                      <SortTh label="In Stock" colKey="stock" sort={prodSort} onSort={(k, d) => setProdSort((c) => toggleSortState(c, k, d))} defaultDir="asc" align="right" variant="light" />
+                      <SortTh label="Days Left" colKey="days" sort={prodSort} onSort={(k, d) => setProdSort((c) => toggleSortState(c, k, d))} defaultDir="asc" align="right" variant="light" />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredProducts.length === 0 ? (
+                      <tr>
+                        <td colSpan={11} className="py-6 text-center text-[var(--muted)]">
+                          No products match this filter.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredProducts.map((p) => {
+                        const risk = riskLabel(p.stockRisk);
+                        return (
+                          <tr key={p.normProductKey} className="border-t border-[var(--line)] hover:bg-[var(--field)]/45">
+                            <td className="py-2 px-3 font-medium">{p.product}</td>
+                            <td className="py-2 px-3">
+                              <span
+                                className={
+                                  p.group === 'Drink'
+                                    ? 'text-[var(--accent)] font-medium'
+                                    : p.group === 'Food & Snacks'
+                                      ? 'text-[var(--ok)] font-medium'
+                                      : 'text-[var(--warn)] font-medium'
+                                }
+                              >
+                                {p.group}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 text-[var(--muted)]">{p.subCategory}</td>
+                            <td className="py-2 px-3 text-right">{p.unitsSold}</td>
+                            <td className="py-2 px-3 text-right">{fmtMoney(p.avgPrice)}</td>
+                            <td className="py-2 px-3 text-right font-semibold">{fmtMoney(p.revenue)}</td>
+                            <td className="py-2 px-3 text-right">
+                              {p.unitCost != null ? (
+                                <span title="Purchase calculation unit cost (Total paid Ã· items purchased)">
+                                  {fmtMoney(p.unitCost)}
+                                </span>
+                              ) : (
+                                <span
+                                  className="text-[var(--muted)]"
+                                  title="No purchase cost matched yet"
+                                >
+                                  â€”
+                                </span>
+                              )}
+                            </td>
+                            <td
+                              className={`py-2 px-3 text-right font-semibold ${
+                                p.grossProfit >= 0 ? 'text-[var(--ok)]' : 'text-[var(--bad)]'
+                              }`}
+                            >
+                              {fmtMoney(p.grossProfit)}
+                            </td>
+                            <td className="py-2 px-3 text-right font-semibold">
+                              {p.grossMarginPct != null ? `${p.grossMarginPct.toFixed(1)}%` : 'â€”'}
+                            </td>
+                            <td className="py-2 px-3 text-right">
+                              {p.inStock != null ? p.inStock : 'â€”'}
+                            </td>
+                            <td className={`py-2 px-3 text-right ${risk.cls}`}>
+                              {p.daysRemaining != null ? `${p.daysRemaining.toFixed(1)}d` : risk.text}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              )}
+
+              {drillView === 'stock_risk' && (
+                <table className="w-full text-xs border-collapse tabular-nums">
+                  <thead className="sticky top-0 bg-[var(--field)] text-[var(--muted)] text-left">
+                    <tr>
+                      <th className="py-2 px-3">SKU</th>
+                      <th className="py-2 px-3">Size</th>
+                      <th className="py-2 px-3">Category</th>
+                      <th className="py-2 px-3 text-right">In Stock</th>
+                      <th className="py-2 px-3 text-right">Daily Velocity</th>
+                      <th className="py-2 px-3 text-right">Est. Days Left</th>
+                      <th className="py-2 px-3 text-right">Alert Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {stockAlerts.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="py-6 text-center text-[var(--muted)]">
+                          All tracked SKUs have healthy coverage (&ge;7 days of stock or above low threshold).
+                        </td>
+                      </tr>
+                    ) : (
+                      stockAlerts.map((s) => {
+                        const r = riskLabel(s.risk);
+                        return (
+                          <tr key={s.skuKey} className="border-t border-[var(--line)]">
+                            <td className="py-2 px-3 font-medium">{s.productName}</td>
+                            <td className="py-2 px-3 text-[var(--muted)]">{s.sizeLabel}</td>
+                            <td className="py-2 px-3">
+                              {s.group} Â· <span className="text-[var(--muted)]">{s.subCategory}</span>
+                            </td>
+                            <td className="py-2 px-3 text-right font-semibold">{s.inStock}</td>
+                            <td className="py-2 px-3 text-right">{s.dailyVelocity.toFixed(2)}/d</td>
+                            <td className="py-2 px-3 text-right">
+                              {s.daysRemaining != null ? `${s.daysRemaining.toFixed(1)}d` : 'â€”'}
+                            </td>
+                            <td className={`py-2 px-3 text-right ${r.cls}`}>
+                              <span className="inline-flex items-center gap-1 justify-end">
+                                <AlertTriangle className="w-3 h-3" />
+                                {r.text}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              )}
+
+              {drillView === 'slow_movers' && (
+                <table className="w-full text-xs border-collapse tabular-nums">
+                  <thead className="sticky top-0 bg-[var(--field)] text-[var(--muted)] text-left">
+                    <tr>
+                      <th className="py-2 px-3">SKU</th>
+                      <th className="py-2 px-3">Size</th>
+                      <th className="py-2 px-3">Category</th>
+                      <th className="py-2 px-3 text-right">Bought</th>
+                      <th className="py-2 px-3 text-right">In Stock</th>
+                      <th className="py-2 px-3 text-right">Daily Velocity</th>
+                      <th className="py-2 px-3 text-right">Tied Capital ({currency})</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {slowMovers.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="py-6 text-center text-[var(--muted)]">
+                          No slow-moving stock detected in this period.
+                        </td>
+                      </tr>
+                    ) : (
+                      slowMovers.map((s) => (
+                        <tr key={s.skuKey} className="border-t border-[var(--line)]">
+                          <td className="py-2 px-3 font-medium">{s.productName}</td>
+                          <td className="py-2 px-3 text-[var(--muted)]">{s.sizeLabel}</td>
+                          <td className="py-2 px-3">
+                            {s.group} Â· <span className="text-[var(--muted)]">{s.subCategory}</span>
+                          </td>
+                          <td className="py-2 px-3 text-right">{s.bought}</td>
+                          <td className="py-2 px-3 text-right font-semibold">{s.inStock}</td>
+                          <td className="py-2 px-3 text-right text-[var(--muted)]">
+                            {s.dailyVelocity.toFixed(2)}/d
+                          </td>
+                          <td className="py-2 px-3 text-right font-semibold">
+                            {s.stockValue != null ? (
+                              fmtMoney(s.stockValue)
+                            ) : (
+                              <span className="inline-flex items-center gap-1 text-[var(--muted)]">
+                                <Package className="w-3 h-3" /> â€”
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+};
+

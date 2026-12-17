@@ -1,0 +1,3656 @@
+﻿
+===== FILE: src/services/bankLogic.ts =====
+import * as pdfjsLib from 'pdfjs-dist';
+import type {
+  BankStatementMeta,
+  BankStatementResult,
+  BankTxn,
+  CategoryRule,
+} from '../types/app';
+import {
+  buildCsv,
+  buildXlsx,
+  fmtD,
+  idbGetAll,
+  idbReplaceAll,
+  longDateTime,
+  lsGet,
+  lsSet,
+  round2,
+  triggerDownload,
+  type ExcelSheetSpec,
+  type SheetCell,
+} from './storage';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
+  'pdfjs-dist/build/pdf.worker.min.mjs',
+  import.meta.url,
+).toString();
+
+export const BANK_DB = 'bank_statements_session';
+export const BANK_STORE = 'statements';
+
+export const RULES_DEFAULT: CategoryRule[] = [
+  { k: 'profit, hibah', c: 'Profit / Hibah' },
+  { k: '[QR]', c: 'QR payment' },
+  { k: 'sewa, rent', c: 'Rent' },
+  { k: 'inter-bank, ibg', c: 'Inter-bank / IBG' },
+];
+
+export function loadBranches(): string[] {
+  try {
+    const a = JSON.parse(lsGet('bs_branches') || 'null');
+    if (
+      Array.isArray(a) &&
+      a.length &&
+      a.every((x) => typeof x === 'string' && x.trim())
+    ) {
+      return a.map((x) => x.toUpperCase()).sort((x, y) => y.length - x.length);
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+export function saveBranches(branches: string[]): void {
+  lsSet('bs_branches', JSON.stringify(branches));
+}
+
+export function loadRules(): CategoryRule[] {
+  try {
+    const a = JSON.parse(lsGet('bs_rules') || 'null');
+    if (
+      Array.isArray(a) &&
+      a.length &&
+      a.every((x) => x && typeof x.k === 'string' && typeof x.c === 'string')
+    ) {
+      return a;
+    }
+  } catch {
+    // ignore
+  }
+  return RULES_DEFAULT.map((x) => ({ ...x }));
+}
+
+export function saveRules(rules: CategoryRule[]): void {
+  lsSet('bs_rules', JSON.stringify(rules));
+}
+
+export function categorizeTxn(t: BankTxn, rules: CategoryRule[]): string {
+  const text = (t.details.join(' ') + ' ' + t.mnemonic).toLowerCase();
+  for (const r of rules) {
+    if (!r.c.trim()) continue;
+    const keys = r.k
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (keys.some((k) => (k === '[qr]' ? t.isQR : text.includes(k)))) {
+      return r.c.trim();
+    }
+  }
+  return t.credit > 0 ? 'Transfer in' : 'Transfer out';
+}
+
+export function recategorizeStatement(
+  r: BankStatementResult,
+  rules: CategoryRule[],
+): BankStatementResult {
+  return {
+    ...r,
+    txns: r.txns.map((t) => ({ ...t, category: categorizeTxn(t, rules) })),
+  };
+}
+
+function computeStatementValidation(
+  txns: BankTxn[],
+  footer: {
+    creditAmt?: number;
+    creditCnt?: number;
+    debitAmt?: number;
+    debitCnt?: number;
+    endBal?: number;
+  },
+  unparsed: string[],
+  begBal: number | null | undefined,
+  rules: CategoryRule[] | null,
+) {
+  let balanceErrors = 0;
+  txns.forEach((t, i) => {
+    if (rules) {
+      t.category = categorizeTxn(t, rules);
+    } else if (!t.category) {
+      t.category = t.credit > 0 ? 'Transfer in' : 'Transfer out';
+    }
+    const prev =
+      i > 0
+        ? txns[i - 1].balance
+        : begBal === null || begBal === undefined
+          ? null
+          : begBal;
+    if (prev === null) {
+      t.check = 'First row';
+      return;
+    }
+    const exp = round2(prev + t.credit - t.debit);
+    if (Math.abs(exp - t.balance) > 0.005) {
+      t.check = `Balance mismatch (expected ${exp.toFixed(2)})`;
+      balanceErrors++;
+    } else {
+      t.check = 'OK';
+    }
+  });
+  const sumCredit = round2(txns.reduce((a, t) => a + t.credit, 0));
+  const sumDebit = round2(txns.reduce((a, t) => a + t.debit, 0));
+  const nCredit = txns.filter((t) => t.credit > 0).length;
+  const nDebit = txns.filter((t) => t.debit > 0).length;
+  const opening =
+    begBal !== null && begBal !== undefined
+      ? begBal
+      : txns.length
+        ? round2(txns[0].balance - txns[0].credit + txns[0].debit)
+        : 0;
+  const closing = txns.length ? txns[txns.length - 1].balance : 0;
+  const cmp = (a: number | undefined, b: number) =>
+    a === undefined ? null : Math.abs(a - b) < 0.005;
+
+  return {
+    count: txns.length,
+    sumCredit,
+    sumDebit,
+    nCredit,
+    nDebit,
+    opening,
+    closing,
+    balanceErrors,
+    unparsed,
+    footer,
+    creditAmtOK: cmp(footer.creditAmt, sumCredit),
+    creditCntOK: footer.creditCnt === undefined ? null : footer.creditCnt === nCredit,
+    debitAmtOK: cmp(footer.debitAmt, sumDebit),
+    debitCntOK: footer.debitCnt === undefined ? null : footer.debitCnt === nDebit,
+    endBalOK: cmp(footer.endBal, closing),
+    begBalKnown: begBal !== null && begBal !== undefined,
+  };
+}
+
+function finalizeStatement(
+  meta: BankStatementMeta,
+  txns: BankTxn[],
+  footer: {
+    creditAmt?: number;
+    creditCnt?: number;
+    debitAmt?: number;
+    debitCnt?: number;
+    endBal?: number;
+  },
+  unparsed: string[],
+  begBal: number | null | undefined,
+  rules: CategoryRule[],
+): Omit<BankStatementResult, 'sig' | 'bank' | 'name' | 'created' | 'createdSource' | 'carry'> {
+  return {
+    meta,
+    txns,
+    validation: computeStatementValidation(txns, footer, unparsed, begBal, rules),
+  };
+}
+
+export function recomputeStatement(r: BankStatementResult): BankStatementResult {
+  const clonedTxns = r.txns.map((t) => ({
+    ...t,
+    date: new Date(t.date),
+    details: [...(t.details || [])],
+  }));
+  const begBal = r.validation.begBalKnown ? r.validation.opening : null;
+  const validation = computeStatementValidation(
+    clonedTxns,
+    r.validation.footer || {},
+    r.validation.unparsed || [],
+    begBal,
+    null,
+  );
+  return {
+    ...r,
+    txns: clonedTxns,
+    validation,
+  };
+}
+
+function groupLines(items: any[]): string[] {
+  const rows: { y: number; parts: { x: number; w: number; s: string }[] }[] = [];
+  items.forEach((it) => {
+    if (!it.str || !it.str.trim()) return;
+    const x = it.transform[4];
+    const y = it.transform[5];
+    let row = rows.find((r) => Math.abs(r.y - y) < 2.5);
+    if (!row) {
+      row = { y, parts: [] };
+      rows.push(row);
+    }
+    row.parts.push({ x, w: it.width || 0, s: it.str });
+  });
+  rows.sort((a, b) => b.y - a.y);
+  return rows
+    .map((r) => {
+      r.parts.sort((a, b) => a.x - b.x);
+      let out = '';
+      let prevEnd: number | null = null;
+      r.parts.forEach((p) => {
+        if (prevEnd !== null && p.x - prevEnd > 1) out += ' ';
+        out += p.s;
+        prevEnd = p.x + p.w;
+      });
+      return out.replace(/\s+/g, ' ').trim();
+    })
+    .filter(Boolean);
+}
+
+const numVal = (s: string): number => parseFloat(String(s).replace(/,/g, ''));
+
+const BRI_AMT = '(-?[\\d,]+\\.\\d{2})';
+const BRI_MAIN = new RegExp(
+  `^(\\d{2}/\\d{2}/\\d{4})\\s+(\\d{3})\\s*-\\s*(.+?)\\s+${BRI_AMT}\\s+${BRI_AMT}\\s+${BRI_AMT}$`,
+);
+const BRI_MNEMONIC =
+  /(DUITNOW\s+\S+\s+GL|(?:CREDIT|DEBIT)\s+PROFIT\/HIBAH|IBG\s+\S+(?:\s+GL)?|CHEQUE\s+\S+|CASH\s+\S+)$/i;
+
+function briSplit(mid: string, branches: string[]): [string, string] {
+  const m = mid.match(BRI_MNEMONIC);
+  if (m && m.index != null) return [mid.slice(0, m.index).trim(), m[1].trim()];
+  for (const b of branches) {
+    if (mid.toUpperCase().startsWith(b)) return [b, mid.slice(b.length).trim()];
+  }
+  return [mid, ''];
+}
+
+function parseDateTimeDMY(s: string): Date | null {
+  const m = /^(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2})/.exec(s || '');
+  return m ? new Date(+m[3], +m[2] - 1, +m[1], +m[4], +m[5]) : null;
+}
+
+export function parseBankRakyat(
+  pages: string[][],
+  rules: CategoryRule[],
+  branches: string[],
+) {
+  const meta: BankStatementMeta = {
+    bank: 'Bank Rakyat',
+    accountNo: '',
+    currency: '',
+    product: '',
+    accountName: '',
+    printed: '',
+    printedDate: null,
+    dateLabel: 'Statement printed by bank',
+    notes: [],
+  };
+  const footer: {
+    creditAmt?: number;
+    creditCnt?: number;
+    debitAmt?: number;
+    debitCnt?: number;
+  } = {};
+  const txns: BankTxn[] = [];
+  const unparsed: string[] = [];
+  let cur: BankTxn | null = null;
+  let ended = false;
+
+  pages.forEach((lines, pi) => {
+    let bodyStart = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (/DATE\s+BRANCH\s+DESCRIPTION/i.test(lines[i])) {
+        bodyStart = i + 1;
+        break;
+      }
+    }
+    const head = bodyStart > 0 ? lines.slice(0, bodyStart) : lines.slice(0, 14);
+    head.forEach((l, i) => {
+      let m: RegExpMatchArray | null;
+      if ((m = l.match(/Account No\s*:\s*(\d+)\s*(\w+)?/i))) {
+        meta.accountNo = meta.accountNo || m[1];
+        meta.currency = meta.currency || m[2] || '';
+      }
+      if ((m = l.match(/Product Code\s*:\s*(.+)$/i))) {
+        meta.product = meta.product || m[1];
+        if (!meta.accountName && head[i + 1]) meta.accountName = head[i + 1];
+      }
+      if ((m = l.match(/DATE PRINTED:\s*(\S+\s+\S+)/i))) {
+        meta.printed = meta.printed || m[1];
+      }
+    });
+    if (bodyStart < 0) {
+      unparsed.push(`Page ${pi + 1}: header not found`);
+      return;
+    }
+    let i = bodyStart;
+    if (lines[i] && /^-{10,}$/.test(lines[i])) i++;
+    for (; i < lines.length; i++) {
+      const l = lines[i];
+      if (/^-{10,}$/.test(l)) continue;
+      let m: RegExpMatchArray | null;
+      if ((m = l.match(/^Total Debit Amount\s*:\s*([\d,.]+)/i))) {
+        footer.debitAmt = numVal(m[1]);
+        ended = true;
+        continue;
+      }
+      if ((m = l.match(/^Total Debit Count\s*:\s*(\d+)/i))) {
+        footer.debitCnt = +m[1];
+        continue;
+      }
+      if ((m = l.match(/^Total Credit Amount\s*:\s*([\d,.]+)/i))) {
+        footer.creditAmt = numVal(m[1]);
+        continue;
+      }
+      if ((m = l.match(/^Total Credit Count\s*:\s*(\d+)/i))) {
+        footer.creditCnt = +m[1];
+        continue;
+      }
+      if (/End Of Report/i.test(l)) continue;
+      if ((m = l.match(BRI_MAIN))) {
+        const [bn, mn] = briSplit(m[3], branches);
+        const [d, mo, y] = m[1].split('/').map(Number);
+        cur = {
+          page: pi + 1,
+          dateStr: m[1],
+          date: new Date(Date.UTC(y, mo - 1, d)),
+          branchCode: m[2],
+          branch: bn,
+          mnemonic: mn,
+          isQR: /QRPAY/i.test(mn),
+          debit: numVal(m[4]),
+          credit: numVal(m[5]),
+          balance: numVal(m[6]),
+          details: [],
+        };
+        txns.push(cur);
+      } else if (cur && !ended) {
+        if (l === '-') continue;
+        cur.details.push(l);
+      } else if (!ended) {
+        unparsed.push(`Page ${pi + 1}: ${l}`);
+      }
+    }
+  });
+
+  meta.printedDate = parseDateTimeDMY(meta.printed);
+  const bn = (pages[0] || [])
+    .join(' ')
+    .match(/BANK KERJASAMA RAKYAT MALAYSIA(?: BERHAD)?/i);
+  meta.bankPrinted = bn
+    ? bn[0].replace(/\b(\w)(\w*)/g, (_, a, b) => a.toUpperCase() + b.toLowerCase())
+    : 'Bank Rakyat';
+
+  return finalizeStatement(meta, txns, footer, unparsed, null, rules);
+}
+
+const MBB_MAIN =
+  /^(\d{2}\/\d{2})(?:\s+(\d{2}\/\d{2}))?\s+(.+?)\s+([\d,]*\.\d{2})([+-])\s+([\d,]*\.\d{2})(DR)?$/;
+
+export function parseMaybank(pages: string[][], rules: CategoryRule[]) {
+  const meta: BankStatementMeta = {
+    bank: 'Maybank',
+    accountNo: '',
+    currency: 'MYR',
+    product: '',
+    accountName: '',
+    printed: '',
+    printedDate: null,
+    dateLabel: 'Statement date',
+    branch: '',
+    notes: ['Maybank cuts customer names at about 20 characters (shown with a * at the end).'],
+  };
+  const footer: { creditAmt?: number; debitAmt?: number; endBal?: number } = {};
+  const txns: BankTxn[] = [];
+  const unparsed: string[] = [];
+  let cur: BankTxn | null = null;
+  let ended = false;
+  let begBal: number | null = null;
+  let stY = 0;
+  let stM = 0;
+
+  pages.forEach((lines, pi) => {
+    let bodyStart = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (/ENTRY DATE\s+VALUE DATE/i.test(lines[i])) {
+        bodyStart = i + 1;
+        break;
+      }
+    }
+    if (bodyStart < 0) {
+      unparsed.push(`Page ${pi + 1}: header not found`);
+      return;
+    }
+    if (!meta.accountNo) {
+      lines.slice(0, bodyStart).forEach((l, i, a) => {
+        let m: RegExpMatchArray | null;
+        if ((m = l.match(/:\s*(\d{2})\/(\d{2})\/(\d{2})$/))) {
+          stY = 2000 + +m[3];
+          stM = +m[2];
+          meta.printedDate = new Date(stY, stM - 1, +m[1]);
+          meta.printed = l.slice(-8);
+        }
+        if (/^\d{9,16}$/.test(l)) meta.accountNo = l;
+        if (/^STATEMENT DATE$/i.test(l) && i > 0) meta.accountName = a[i - 1];
+        if (/^IBS\s/.test(l)) meta.branch = l;
+        if ((m = l.match(/(CURRENT ACCOUNT\S*|SAVINGS ACCOUNT\S*)\s*$/))) {
+          meta.product = meta.product || m[1];
+        }
+      });
+    }
+    for (let i = bodyStart; i < lines.length; i++) {
+      const l = lines[i];
+      if (/^BAKI LEGAR/i.test(l)) break;
+      let m: RegExpMatchArray | null;
+      if ((m = l.match(/^BEGINNING BALANCE\s+([\d,]*\.\d{2})(DR)?$/i))) {
+        begBal = numVal(m[1]) * (m[2] ? -1 : 1);
+        continue;
+      }
+      if ((m = l.match(/^ENDING BALANCE\s*:\s*([\d,]*\.\d{2})(DR)?/i))) {
+        footer.endBal = numVal(m[1]) * (m[2] ? -1 : 1);
+        ended = true;
+        continue;
+      }
+      if ((m = l.match(/^TOTAL DEBIT\s*:\s*([\d,]*\.\d{2})/i))) {
+        footer.debitAmt = numVal(m[1]);
+        continue;
+      }
+      if ((m = l.match(/^TOTAL CREDIT\s*:\s*([\d,]*\.\d{2})/i))) {
+        footer.creditAmt = numVal(m[1]);
+        continue;
+      }
+      if (ended) continue;
+      if ((m = l.match(MBB_MAIN))) {
+        const [d, mo] = m[1].split('/').map(Number);
+        const y = stM && mo > stM ? stY - 1 : stY || new Date().getFullYear();
+        const amt = numVal(m[4]);
+        const isCredit = m[5] === '+';
+        const bal = numVal(m[6]) * (m[7] ? -1 : 1);
+        cur = {
+          page: pi + 1,
+          dateStr: `${m[1]}/${y}`,
+          date: new Date(Date.UTC(y, mo - 1, d)),
+          branchCode: '',
+          branch: '',
+          mnemonic: m[3],
+          isQR: false,
+          debit: isCredit ? 0 : amt,
+          credit: isCredit ? amt : 0,
+          balance: bal,
+          details: [],
+        };
+        txns.push(cur);
+      } else if (cur) {
+        if (l === '.' || l === '=') continue;
+        cur.details.push(l);
+      } else {
+        unparsed.push(`Page ${pi + 1}: ${l}`);
+      }
+    }
+  });
+
+  const mb = (pages[0] || [])
+    .map((l) => l.match(/^(Maybank[A-Za-z ]*?Berhad)/i))
+    .find(Boolean);
+  meta.bankPrinted = mb ? mb[1] : 'Maybank';
+
+  txns.forEach((t) => {
+    if (t.details.length && /\*$/.test(t.details[0])) {
+      t.details[0] = t.details[0].replace(/\s*\*$/, '').trim();
+    }
+    t.isQR = /DUITNOW QR/i.test(t.details.join(' '));
+  });
+
+  if (
+    txns.some(
+      (t) =>
+        !t.isQR &&
+        t.credit > 0 &&
+        !t.details[0] &&
+        !/IBG|INTER-BANK/i.test(t.mnemonic + ' ' + t.details.join(' ')),
+    )
+  ) {
+    meta.notes.push(
+      'Rows with no customer name, only a reference number, are labelled â€œTransfer inâ€ because the statement does not say whether they were QR payments.',
+    );
+  }
+
+  return finalizeStatement(meta, txns, footer, unparsed, begBal, rules);
+}
+
+export const BANKS = [
+  {
+    id: 'bri',
+    name: 'Bank Rakyat',
+    short: 'BankRakyat',
+    detect: (p: string[][]) =>
+      p.slice(0, 2).some((pg) => pg.some((l) => /BANK KERJASAMA RAKYAT/i.test(l))),
+  },
+  {
+    id: 'maybank',
+    name: 'Maybank / Maybank Islamic',
+    short: 'Maybank',
+    detect: (p: string[][]) =>
+      p.slice(0, 2).some((pg) => pg.some((l) => /maybank/i.test(l))) &&
+      p.slice(0, 2).some((pg) => pg.some((l) => /ENTRY DATE\s+VALUE DATE/i.test(l))),
+  },
+];
+
+export function detectBank(pages: string[][]): string | null {
+  const b = BANKS.find((x) => x.detect(pages));
+  return b ? b.id : null;
+}
+
+export const BANK_SCAN_PROMPT = `You are reading ONE page (a picture) of a monthly bank statement from a bank in Malaysia (Malay and English). It may be a scan or a photo. Read it carefully.
+
+Reply with ONLY one JSON object, nothing else, in exactly this shape:
+{"bank": string|null, "account_no": string|null, "account_name": string|null, "statement_date": "YYYY-MM-DD"|null, "opening_balance": number|null, "ending_balance": number|null, "total_debit": number|null, "total_credit": number|null, "debit_count": number|null, "credit_count": number|null, "rows": [{"date": "YYYY-MM-DD", "description": [string], "debit": number|null, "credit": number|null, "balance": number|null}]}
+
+Rules:
+- rows has one entry per transaction line on THIS page, in printed order. Do not include headings, page totals, or "brought forward" lines as rows.
+- description is the list of printed text lines for that transaction: the transaction type or code first, then every following detail line exactly as printed. Do not translate or shorten.
+- Dates are day-month-year. Return them as YYYY-MM-DD. If the year is not printed on a row, take it from the statement date.
+- debit is money out, credit is money in. The other one is null. Numbers are plain JSON numbers with no "RM" and no commas.
+- balance is the running balance printed after that transaction. A balance marked DR or shown with a minus sign is negative.
+- opening_balance is the "beginning balance" or "baki permulaan", only if printed on this page. ending_balance, total_debit, total_credit, debit_count and credit_count are filled only if printed on this page.
+- Use null for anything not printed or unreadable. Never guess and never calculate a value that is not printed.
+- If the picture is not a bank statement page, reply {"error":"not a statement"}.`;
+
+const isoToUTC = (s: unknown): Date | null => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || ''));
+  return m ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])) : null;
+};
+
+const numOrNull = (v: unknown): number | null => {
+  if (v == null || v === '') return null;
+  const n = parseFloat(String(v).replace(/[^\d.\-]/g, ''));
+  return Number.isFinite(n) ? n : null;
+};
+
+export function parseScannedPages(pageResults: any[], rules: CategoryRule[]) {
+  const meta: BankStatementMeta = {
+    bank: 'Scanned statement',
+    bankPrinted: 'Scanned statement',
+    accountNo: '',
+    currency: '',
+    product: '',
+    accountName: '',
+    printed: '',
+    printedDate: null,
+    dateLabel: 'Statement date',
+    notes: [
+      'Read from page pictures by AI. The totals, counts and running balance were checked in code.',
+    ],
+  };
+  const footer: {
+    creditAmt?: number;
+    creditCnt?: number;
+    debitAmt?: number;
+    debitCnt?: number;
+    endBal?: number;
+  } = {};
+  const txns: BankTxn[] = [];
+  const unparsed: string[] = [];
+  let begBal: number | null = null;
+
+  pageResults.forEach((raw, pi) => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.error) {
+      unparsed.push(
+        `Page ${pi + 1}: ${raw && raw.error ? raw.error : 'nothing was read'}`,
+      );
+      return;
+    }
+    if (!Array.isArray(raw.rows)) {
+      unparsed.push(`Page ${pi + 1}: the answer had no list of rows`);
+    }
+    if (raw.bank && meta.bank === 'Scanned statement') {
+      meta.bank = String(raw.bank);
+      meta.bankPrinted = String(raw.bank);
+    }
+    if (raw.account_no && !meta.accountNo) meta.accountNo = String(raw.account_no);
+    if (raw.account_name && !meta.accountName) meta.accountName = String(raw.account_name);
+    const sd = isoToUTC(raw.statement_date);
+    if (sd && !meta.printedDate) {
+      meta.printedDate = new Date(
+        sd.getUTCFullYear(),
+        sd.getUTCMonth(),
+        sd.getUTCDate(),
+      );
+      meta.printed = String(raw.statement_date);
+    }
+    const ob = numOrNull(raw.opening_balance);
+    if (ob != null && begBal === null) begBal = ob;
+    const set = (k: keyof typeof footer, v: number | null) => {
+      if (v != null && footer[k] === undefined) footer[k] = v;
+    };
+    set('endBal', numOrNull(raw.ending_balance));
+    set('debitAmt', numOrNull(raw.total_debit));
+    set('creditAmt', numOrNull(raw.total_credit));
+    set('debitCnt', numOrNull(raw.debit_count));
+    set('creditCnt', numOrNull(raw.credit_count));
+
+    (Array.isArray(raw.rows) ? raw.rows : []).forEach((row: any) => {
+      const dt = isoToUTC(row?.date);
+      const debit = numOrNull(row?.debit);
+      const credit = numOrNull(row?.credit);
+      const bal = numOrNull(row?.balance);
+      const desc = (
+        Array.isArray(row?.description) ? row.description : [row?.description]
+      )
+        .map((x: unknown) => String(x == null ? '' : x).trim())
+        .filter(Boolean);
+      if (!dt || (debit == null && credit == null) || bal == null) {
+        unparsed.push(
+          `Page ${pi + 1}: row not complete (${row?.date || 'no date'} ${desc.join(' ')})`,
+        );
+        return;
+      }
+      txns.push({
+        page: pi + 1,
+        dateStr: String(row.date),
+        date: dt,
+        branchCode: '',
+        branch: '',
+        mnemonic: desc[0] || '',
+        isQR: /QR/i.test(desc.join(' ')),
+        debit: debit || 0,
+        credit: credit || 0,
+        balance: bal,
+        details: desc.slice(1),
+      });
+    });
+  });
+
+  return finalizeStatement(meta, txns, footer, unparsed, begBal, rules);
+}
+
+function parsePdfDate(s: string): Date | null {
+  const m = /^D:(\d{4})(\d{2})(\d{2})(\d{2})?(\d{2})?(\d{2})?/.exec(s || '');
+  return m
+    ? new Date(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0))
+    : null;
+}
+
+export async function readBankPdfFile(
+  file: File,
+  onProgress: (p: number, n: number) => void,
+) {
+  const data = new Uint8Array(await file.arrayBuffer());
+  const pdf = await pdfjsLib.getDocument({ data }).promise;
+  const pages: string[][] = [];
+  for (let p = 1; p <= pdf.numPages; p++) {
+    const tc = await (await pdf.getPage(p)).getTextContent();
+    pages.push(groupLines(tc.items));
+    onProgress(p, pdf.numPages);
+  }
+  let created: Date | null = null;
+  let createdSource = '';
+  try {
+    const md: any = await pdf.getMetadata();
+    created = parsePdfDate(md?.info?.CreationDate);
+    if (created) createdSource = 'From the PDF file properties';
+  } catch {
+    // ignore
+  }
+  if (!created && file.lastModified) {
+    created = new Date(file.lastModified);
+    createdSource = 'From the fileâ€™s last-modified time';
+  }
+  const chars = pages.reduce((a, l) => a + l.join('').length, 0);
+  return {
+    pages,
+    created,
+    createdSource,
+    pdf,
+    scanned: chars < 120 * Math.max(1, pages.length),
+  };
+}
+
+export async function renderPdfPageBlob(pdf: any, pageNum: number): Promise<Blob> {
+  const page = await pdf.getPage(pageNum);
+  const vp = page.getViewport({ scale: 2 });
+  const c = document.createElement('canvas');
+  c.width = vp.width;
+  c.height = vp.height;
+  const ctx = c.getContext('2d');
+  if (ctx) await page.render({ canvas: c, canvasContext: ctx, viewport: vp }).promise;
+  const k = Math.min(1, 1800 / Math.max(c.width, c.height));
+  const s = document.createElement('canvas');
+  s.width = Math.max(1, Math.round(c.width * k));
+  s.height = Math.max(1, Math.round(c.height * k));
+  const sctx = s.getContext('2d');
+  if (sctx) sctx.drawImage(c, 0, 0, s.width, s.height);
+  return new Promise((res, rej) =>
+    s.toBlob((b) => (b ? res(b) : rej(new Error('blob'))), 'image/jpeg', 0.9),
+  );
+}
+
+export function sortAndChainStatements(
+  list: BankStatementResult[],
+): BankStatementResult[] {
+  const sorted = list
+    .slice()
+    .sort(
+      (a, b) =>
+        (a.txns[0] ? new Date(a.txns[0].date).getTime() : 0) -
+        (b.txns[0] ? new Date(b.txns[0].date).getTime() : 0),
+    );
+  return sorted.map((r, i) => {
+    let carry: BankStatementResult['carry'] = null;
+    if (
+      i > 0 &&
+      r.meta.accountNo &&
+      sorted[i - 1].meta.accountNo === r.meta.accountNo
+    ) {
+      const p = sorted[i - 1];
+      carry = {
+        ok: Math.abs(p.validation.closing - r.validation.opening) < 0.005,
+        prev: p.validation.closing,
+        prevName: p.name,
+      };
+    }
+    return { ...r, carry };
+  });
+}
+
+export async function loadSavedStatements(): Promise<BankStatementResult[]> {
+  const rows = await idbGetAll<any>(BANK_DB, BANK_STORE);
+  const parsed: BankStatementResult[] = rows.map((r) => ({
+    ...r,
+    created: r.created ? new Date(r.created) : null,
+    meta: {
+      ...r.meta,
+      printedDate: r.meta?.printedDate ? new Date(r.meta.printedDate) : null,
+    },
+    txns: (r.txns || []).map((t: any) => ({ ...t, date: new Date(t.date) })),
+  }));
+  return sortAndChainStatements(parsed);
+}
+
+export async function persistStatements(
+  list: BankStatementResult[],
+): Promise<void> {
+  const packed = list.map((r, idx) => ({
+    id: idx + 1,
+    ...r,
+  }));
+  await idbReplaceAll(BANK_DB, BANK_STORE, packed);
+}
+
+export const bankDisplayName = (id: string): string =>
+  id === 'scan'
+    ? 'Scanned PDF (read by AI)'
+    : BANKS.find((b) => b.id === id)?.name || id;
+
+export const bankShortName = (id: string): string =>
+  id === 'scan' ? 'Scanned' : BANKS.find((b) => b.id === id)?.short || 'Bank';
+
+export async function exportBankFile(
+  results: BankStatementResult[],
+  kind: 'xlsx' | 'csv',
+  companyName: string,
+  reportTitle: string,
+): Promise<string> {
+  const allRows = results.flatMap((r) => r.txns);
+  const hasBr = allRows.some((t) => t.branchCode || t.branch);
+  const head: SheetCell[] = ['No', 'Date'].concat(
+    hasBr ? ['Br.', 'Branch'] : [],
+    [
+      'Type',
+      'Detail 1',
+      'Detail 2',
+      'Detail 3',
+      'Debit (RM)',
+      'Credit (RM)',
+      'Balance (RM)',
+      'Category',
+      'Check',
+    ],
+  );
+  const txRows: SheetCell[][] = allRows.map((t, i) =>
+    ([i + 1, new Date(t.date)] as SheetCell[]).concat(
+      hasBr ? [t.branchCode, t.branch] : [],
+      [
+        t.mnemonic,
+        t.details[0] || '',
+        t.details[1] || '',
+        t.details[2] || '',
+        t.debit,
+        t.credit,
+        t.balance,
+        t.category || '',
+        t.check || '',
+      ],
+    ),
+  );
+  const dCol = hasBr ? 8 : 6;
+  const cCol = hasBr ? 9 : 7;
+  const sumDeb = round2(allRows.reduce((a, t) => a + t.debit, 0));
+  const sumCred = round2(allRows.reduce((a, t) => a + t.credit, 0));
+  const colLet = (n: number) => String.fromCharCode(65 + n);
+  const nTx = txRows.length + 1;
+  const totalTx: SheetCell[] = new Array(head.length).fill('');
+  totalTx[hasBr ? 4 : 2] = 'Total';
+  totalTx[dCol] = { f: `SUM(${colLet(dCol)}2:${colLet(dCol)}${nTx})`, v: sumDeb };
+  totalTx[cCol] = { f: `SUM(${colLet(cCol)}2:${colLet(cCol)}${nTx})`, v: sumCred };
+
+  const last = results[results.length - 1];
+  const lastDt = allRows.length
+    ? allRows[allRows.length - 1].date
+    : new Date();
+  const stamp =
+    ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][
+      new Date(lastDt).getUTCMonth()
+    ] +
+    '-' +
+    new Date(lastDt).getUTCFullYear();
+  const bShort = last ? bankShortName(last.bank) : 'Bank';
+
+  if (kind === 'csv') {
+    const fn = `${bShort}-Statements_${stamp}.csv`;
+    triggerDownload(fn, buildCsv([head, ...txRows, totalTx]));
+    return fn;
+  }
+
+  // Daily Summary sheet
+  const byDay = new Map<string, { d: Date; deb: number; cred: number; cnt: number; end: number }>();
+  allRows.forEach((t) => {
+    const key = fmtD(new Date(t.date));
+    const cur = byDay.get(key) || {
+      d: new Date(t.date),
+      deb: 0,
+      cred: 0,
+      cnt: 0,
+      end: t.balance,
+    };
+    cur.deb = round2(cur.deb + t.debit);
+    cur.cred = round2(cur.cred + t.credit);
+    cur.cnt++;
+    cur.end = t.balance;
+    byDay.set(key, cur);
+  });
+  const dailyHead: SheetCell[] = ['Date', 'Transactions', 'Debit (RM)', 'Credit (RM)', 'Closing Balance (RM)'];
+  const dailyRows: SheetCell[][] = [...byDay.values()].map((x) => [
+    x.d,
+    x.cnt,
+    x.deb,
+    x.cred,
+    x.end,
+  ]);
+  const nDay = dailyRows.length + 1;
+  const dailyTotal: SheetCell[] = [
+    'Total',
+    { f: `SUM(B2:B${nDay})`, v: allRows.length },
+    { f: `SUM(C2:C${nDay})`, v: sumDeb },
+    { f: `SUM(D2:D${nDay})`, v: sumCred },
+    '',
+  ];
+
+  // Summary sheet
+  const sumRows: SheetCell[][] = [
+    [companyName || last?.meta.accountName || 'Company name', ''],
+    [reportTitle || 'Bank Statement Conversion', ''],
+    ['Report generated', longDateTime(new Date())],
+    ['Statements loaded', results.length],
+    ['Total transactions', allRows.length],
+    ['Total credit (RM)', sumCred],
+    ['Total debit (RM)', sumDeb],
+    ['', ''],
+    ['Category', 'Transactions', 'Debit (RM)', 'Credit (RM)'],
+  ];
+  const byCat = new Map<string, { n: number; d: number; c: number }>();
+  allRows.forEach((t) => {
+    const k = t.category || 'Other';
+    const o = byCat.get(k) || { n: 0, d: 0, c: 0 };
+    o.n++;
+    o.d = round2(o.d + t.debit);
+    o.c = round2(o.c + t.credit);
+    byCat.set(k, o);
+  });
+  const catStart = sumRows.length + 1;
+  [...byCat.entries()].forEach(([k, o]) => {
+    sumRows.push([k, o.n, o.d, o.c]);
+  });
+  sumRows.push([
+    'Total',
+    { f: `SUM(B${catStart}:B${sumRows.length})`, v: allRows.length },
+    { f: `SUM(C${catStart}:C${sumRows.length})`, v: sumDeb },
+    { f: `SUM(D${catStart}:D${sumRows.length})`, v: sumCred },
+  ]);
+
+  const txWidths = [6, 12].concat(
+    hasBr ? [6, 22] : [],
+    [22, 26, 24, 24, 14, 14, 15, 18, 22],
+  );
+  const txFmts: Record<number, string> = {
+    1: 'dd/mm/yyyy',
+    [dCol]: '#,##0.00',
+    [cCol]: '#,##0.00',
+    [cCol + 1]: '#,##0.00',
+  };
+
+  const specs: ExcelSheetSpec[] = [
+    {
+      name: 'Transactions',
+      rows: [head, ...txRows, totalTx],
+      widths: txWidths,
+      fmts: txFmts,
+      freeze: 1,
+      filter: nTx,
+      totalRow: true,
+    },
+    {
+      name: 'Daily Summary',
+      rows: [dailyHead, ...dailyRows, dailyTotal],
+      widths: [14, 14, 16, 16, 20],
+      fmts: { 0: 'dd/mm/yyyy', 2: '#,##0.00', 3: '#,##0.00', 4: '#,##0.00' },
+      freeze: 1,
+      filter: nDay,
+      totalRow: true,
+    },
+    {
+      name: 'Summary',
+      rows: sumRows,
+      widths: [34, 24, 16, 16],
+      fmts: { 2: '#,##0.00', 3: '#,##0.00' },
+      fmtFrom: 9,
+      merges: [
+        [0, 0, 0, 1],
+        [1, 0, 1, 1],
+      ],
+      title: [0],
+      head: [8],
+      boldCol0: true,
+      totalRow: true,
+    },
+  ];
+
+  const fn = `${bShort}-Statements_${stamp}.xlsx`;
+  triggerDownload(fn, await buildXlsx(specs));
+  return fn;
+}
+
+===== FILE: src/services/matchLogic.ts =====
+import type { BankStatementResult, BankTxn, ReceiptRecord } from '../types/app';
+import {
+  buildXlsx,
+  fmtD,
+  near,
+  round2,
+  triggerDownload,
+  type ExcelSheetSpec,
+  type SheetCell,
+} from './storage';
+
+export interface MatchedPair {
+  id: string;
+  kind: 'Single' | 'Combined batch';
+  receipts: ReceiptRecord[];
+  bankTxn: BankTxn & { source: string };
+  amount: number;
+  dayDiff: number;
+}
+
+export interface MatchRunResult {
+  matched: MatchedPair[];
+  unmatchedReceipts: ReceiptRecord[];
+  unmatchedDebits: (BankTxn & { source: string })[];
+}
+
+const isoToUtcMs = (iso: string): number | null => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || '');
+  return m ? Date.UTC(+m[1], +m[2] - 1, +m[3]) : null;
+};
+
+const dayDiffBetween = (receiptIso: string, txnDate: Date): number | null => {
+  const rms = isoToUtcMs(receiptIso);
+  if (rms == null) return null;
+  const tms = Date.UTC(
+    txnDate.getUTCFullYear(),
+    txnDate.getUTCMonth(),
+    txnDate.getUTCDate(),
+  );
+  return Math.round((tms - rms) / 86400000);
+};
+
+export function runPaymentMatching(
+  receipts: ReceiptRecord[],
+  statements: BankStatementResult[],
+  beforeDays: number,
+  afterDays: number,
+): MatchRunResult {
+  const usableRecs = receipts.filter(
+    (r) =>
+      r.status !== 'reading' &&
+      r.status !== 'queued' &&
+      r.d.total != null &&
+      r.d.total > 0,
+  );
+  const debits: (BankTxn & { source: string })[] = statements.flatMap((s) =>
+    s.txns
+      .filter((t) => t.debit > 0)
+      .map((t) => ({ ...t, source: s.name })),
+  );
+
+  const usedRecIds = new Set<number>();
+  const usedDebitIdx = new Set<number>();
+  const matched: MatchedPair[] = [];
+
+  // Pass 1: 1-to-1 exact amount inside date window (preferring smallest |dayDiff| and supplier name hint)
+  usableRecs.forEach((r) => {
+    const tot = r.d.total!;
+    let bestIdx = -1;
+    let bestScore = Infinity;
+
+    debits.forEach((t, idx) => {
+      if (usedDebitIdx.has(idx)) return;
+      if (!near(t.debit, tot)) return;
+      const dd = r.d.date ? dayDiffBetween(r.d.date, new Date(t.date)) : 0;
+      if (dd === null) return;
+      if (dd < -beforeDays || dd > afterDays) return;
+
+      const supWords = (r.d.supplier || '')
+        .toUpperCase()
+        .split(/\s+/)
+        .filter((w) => w.length >= 3);
+      const bankText = `${t.mnemonic} ${t.details.join(' ')}`.toUpperCase();
+      const nameHit = supWords.some((w) => bankText.includes(w)) ? -5 : 0;
+      const score = Math.abs(dd) + nameHit;
+      if (score < bestScore) {
+        bestScore = score;
+        bestIdx = idx;
+      }
+    });
+
+    if (bestIdx >= 0) {
+      usedRecIds.add(r.id);
+      usedDebitIdx.add(bestIdx);
+      const t = debits[bestIdx];
+      const dd = r.d.date ? dayDiffBetween(r.d.date, new Date(t.date)) || 0 : 0;
+      matched.push({
+        id: `m1_${r.id}_${bestIdx}`,
+        kind: 'Single',
+        receipts: [r],
+        bankTxn: t,
+        amount: tot,
+        dayDiff: dd,
+      });
+    }
+  });
+
+  // Pass 2: Combined same-supplier receipts paid in one bank debit
+  const remBySupplier = new Map<string, ReceiptRecord[]>();
+  usableRecs.forEach((r) => {
+    if (usedRecIds.has(r.id)) return;
+    const key = (r.d.supplier || '(unknown)').toUpperCase().trim();
+    const arr = remBySupplier.get(key) || [];
+    arr.push(r);
+    remBySupplier.set(key, arr);
+  });
+
+  debits.forEach((t, idx) => {
+    if (usedDebitIdx.has(idx)) return;
+    for (const [, group] of remBySupplier.entries()) {
+      const avail = group.filter((r) => !usedRecIds.has(r.id));
+      if (avail.length < 2) continue;
+      // Filter to receipts within window of this bank debit
+      const inWin = avail.filter((r) => {
+        if (!r.d.date) return true;
+        const dd = dayDiffBetween(r.d.date, new Date(t.date));
+        return dd !== null && dd >= -beforeDays && dd <= afterDays;
+      });
+      if (inWin.length < 2) continue;
+
+      // Subset sum search (capped at first 14 items to stay instant)
+      const slice = inWin.slice(0, 14);
+      let found: ReceiptRecord[] | null = null;
+      const dfs = (start: number, sum: number, picked: ReceiptRecord[]) => {
+        if (found) return;
+        if (picked.length >= 2 && near(round2(sum), t.debit)) {
+          found = picked.slice();
+          return;
+        }
+        if (sum > t.debit + 0.01) return;
+        for (let i = start; i < slice.length; i++) {
+          picked.push(slice[i]);
+          dfs(i + 1, sum + (slice[i].d.total || 0), picked);
+          picked.pop();
+        }
+      };
+      dfs(0, 0, []);
+
+      if (found) {
+        const picked = found as ReceiptRecord[];
+        picked.forEach((r) => usedRecIds.add(r.id));
+        usedDebitIdx.add(idx);
+        const dd = picked[0].d.date
+          ? dayDiffBetween(picked[0].d.date, new Date(t.date)) || 0
+          : 0;
+        matched.push({
+          id: `mN_${idx}`,
+          kind: 'Combined batch',
+          receipts: picked,
+          bankTxn: t,
+          amount: t.debit,
+          dayDiff: dd,
+        });
+        break;
+      }
+    }
+  });
+
+  const unmatchedReceipts = usableRecs.filter((r) => !usedRecIds.has(r.id));
+  const unmatchedDebits = debits.filter((_, idx) => !usedDebitIdx.has(idx));
+
+  return { matched, unmatchedReceipts, unmatchedDebits };
+}
+
+export async function exportMatchExcel(res: MatchRunResult): Promise<string> {
+  const mHead: SheetCell[] = [
+    'Match Type',
+    'Supplier',
+    'Receipt Date(s)',
+    'Receipt No(s)',
+    'Bank Date',
+    'Bank Description',
+    'Amount (RM)',
+    'Days Apart',
+    'Statement File',
+  ];
+  const mRows: SheetCell[][] = res.matched.map((m) => [
+    m.kind,
+    m.receipts.map((r) => r.d.supplier || r.name).join(', '),
+    m.receipts.map((r) => r.d.date || 'â€”').join(', '),
+    m.receipts.map((r) => r.d.receiptNo || r.name).join(', '),
+    fmtD(new Date(m.bankTxn.date)),
+    `${m.bankTxn.mnemonic} ${m.bankTxn.details.join(' ')}`.trim(),
+    m.amount,
+    m.dayDiff,
+    m.bankTxn.source,
+  ]);
+
+  const urHead: SheetCell[] = ['Date', 'Supplier', 'Receipt No', 'Total (RM)', 'File'];
+  const urRows: SheetCell[][] = res.unmatchedReceipts.map((r) => [
+    r.d.date || '',
+    r.d.supplier,
+    r.d.receiptNo,
+    r.d.total ?? 0,
+    r.name,
+  ]);
+
+  const udHead: SheetCell[] = ['Date', 'Type', 'Details', 'Debit (RM)', 'Statement File'];
+  const udRows: SheetCell[][] = res.unmatchedDebits.map((t) => [
+    fmtD(new Date(t.date)),
+    t.mnemonic,
+    t.details.join(' '),
+    t.debit,
+    t.source,
+  ]);
+
+  const specs: ExcelSheetSpec[] = [
+    {
+      name: 'Matched Payments',
+      rows: [mHead, ...mRows],
+      widths: [16, 28, 18, 22, 13, 38, 14, 12, 26],
+      fmts: { 6: '#,##0.00' },
+      freeze: 1,
+    },
+    {
+      name: 'Unmatched Receipts',
+      rows: [urHead, ...urRows],
+      widths: [13, 28, 22, 14, 28],
+      fmts: { 3: '#,##0.00' },
+      freeze: 1,
+    },
+    {
+      name: 'Unmatched Bank Debits',
+      rows: [udHead, ...udRows],
+      widths: [13, 22, 42, 14, 28],
+      fmts: { 3: '#,##0.00' },
+      freeze: 1,
+    },
+  ];
+  const fn = `Payment-Matching_${new Date().toISOString().slice(0, 10)}.xlsx`;
+  triggerDownload(fn, await buildXlsx(specs));
+  return fn;
+}
+
+===== FILE: src/services/productCatalogLogic.ts =====
+import type {
+  CatalogProduct,
+  CatalogProductInput,
+  MemoryItem,
+  ProductCategoryGroup,
+  ProductSubCategory,
+  ReceiptRecord,
+  ReportVendingPrefs,
+  VendingSaleRow,
+  VendingWorkspaceData,
+  WorkspaceArchiveRecord,
+} from '../types/app.ts';
+import {
+  CAT_MAP_PREFIX,
+  CAT_SKU_PREFIX,
+  IGNORE_SKU_VALUE,
+  SKU_MAP_PREFIX,
+  buildCatalogIndex,
+  catalogSkuKey,
+  cleanProductForStock,
+  extractSizeWeight,
+  formatCatalogProductLabel,
+  matchCatalogProductForReceiptItem,
+  matchCatalogProductForVendingName,
+  normCatalogBarcode,
+  normCatalogText,
+  normalizeCatalogSizeLabel,
+  parseCatalogIdFromRef,
+} from './stockCore.ts';
+import { classifyReportProduct, groupForSubCategory } from './reportKpiLogic.ts';
+import {
+  buildXlsx,
+  triggerDownload,
+  type ExcelSheetSpec,
+  type SheetCell,
+} from './storage.ts';
+
+export {
+  CAT_MAP_PREFIX,
+  CAT_SKU_PREFIX,
+  buildCatalogIndex,
+  catalogSkuKey,
+  formatCatalogProductLabel,
+  matchCatalogProductForReceiptItem,
+  matchCatalogProductForVendingName,
+  normCatalogBarcode,
+  normCatalogText,
+  normalizeCatalogSizeLabel,
+  parseCatalogIdFromRef,
+};
+
+export interface LegacyImportCandidate {
+  key: string;
+  selected: boolean;
+  alreadyRegistered: boolean;
+  matchedExistingId?: number;
+  sources: string[];
+  name: string;
+  sizeLabel: string;
+  brand: string;
+  categoryGroup: ProductCategoryGroup;
+  subCategory: ProductSubCategory;
+  defaultPack: number | null;
+  barcode: string;
+  supplierAliases: string[];
+  vendingAliases: string[];
+  notes: string;
+}
+
+export function computeLegacyMemoryCandidateKey(
+  m: Pick<MemoryItem, 'name' | 'size' | 'desc'>,
+): string | null {
+  const cleanRaw = String(m?.name || '').trim();
+  if (!cleanRaw) return null;
+  const cleaned = cleanProductForStock(cleanRaw);
+  const prodName = cleaned.productName || cleanRaw;
+  const prodNorm = normCatalogText(prodName);
+  if (!prodNorm) return null;
+  const sizeParsed = m.size?.trim()
+    ? normalizeCatalogSizeLabel(m.size)
+    : extractSizeWeight(cleanRaw, m.desc || '');
+  return `${prodNorm}::${sizeParsed.sizeKey}`;
+}
+
+export function collectLegacyProductCandidates(params: {
+  existingProducts: CatalogProduct[];
+  memory: Record<string, MemoryItem>;
+  receipts: Array<Omit<ReceiptRecord, 'blobs' | 'full'>>;
+  archives: WorkspaceArchiveRecord[];
+  vendingData: VendingWorkspaceData;
+  reportPrefs: ReportVendingPrefs;
+  dismissedKeys?: string[] | Set<string>;
+}): LegacyImportCandidate[] {
+  const {
+    existingProducts,
+    memory,
+    receipts,
+    archives,
+    vendingData,
+    reportPrefs,
+    dismissedKeys,
+  } = params;
+
+  const dismissedSet = new Set<string>(
+    Array.from(dismissedKeys || [])
+      .map((k) => String(k || '').trim().toUpperCase())
+      .filter(Boolean),
+  );
+
+  const index = buildCatalogIndex(existingProducts);
+  const candMap = new Map<
+    string,
+    {
+      name: string;
+      sizeLabel: string;
+      sizeKey: string;
+      brand: string;
+      defaultPack: number | null;
+      barcode: string;
+      supplierAliases: Set<string>;
+      vendingAliases: Set<string>;
+      sources: Set<string>;
+      notes: string;
+    }
+  >();
+
+  const ensureCandidate = (
+    rawName: string,
+    opts?: {
+      size?: string;
+      desc?: string;
+      brand?: string;
+      pack?: number | null;
+      barcode?: string;
+      supplierAlias?: string;
+      vendingAlias?: string;
+      source: string;
+      keepExactName?: boolean;
+    },
+  ) => {
+    const cleanRaw = String(rawName || '').trim();
+    if (!cleanRaw) return;
+    const cleaned = opts?.keepExactName
+      ? { productName: cleanRaw, productKey: normCatalogText(cleanRaw) }
+      : cleanProductForStock(cleanRaw);
+    const prodName = cleaned.productName || cleanRaw;
+    const prodNorm = normCatalogText(prodName);
+    if (!prodNorm) return;
+
+    const sizeParsed = opts?.size?.trim()
+      ? normalizeCatalogSizeLabel(opts.size)
+      : extractSizeWeight(cleanRaw, opts?.desc || '');
+    const candKey = `${prodNorm}::${sizeParsed.sizeKey}`;
+
+    let entry = candMap.get(candKey);
+    if (!entry) {
+      entry = {
+        name: prodName,
+        sizeLabel: sizeParsed.sizeLabel,
+        sizeKey: sizeParsed.sizeKey,
+        brand: (opts?.brand || '').trim(),
+        defaultPack:
+          opts?.pack && Number.isFinite(opts.pack) && opts.pack > 0
+            ? Math.round(opts.pack)
+            : null,
+        barcode: (opts?.barcode || '').trim(),
+        supplierAliases: new Set<string>(),
+        vendingAliases: new Set<string>(),
+        sources: new Set<string>(),
+        notes: (opts?.desc || '').trim(),
+      };
+      candMap.set(candKey, entry);
+    } else {
+      if (!entry.brand && opts?.brand?.trim()) entry.brand = opts.brand.trim();
+      if (!entry.defaultPack && opts?.pack && opts.pack > 0) {
+        entry.defaultPack = Math.round(opts.pack);
+      }
+      if (!entry.barcode && opts?.barcode?.trim()) entry.barcode = opts.barcode.trim();
+      if (!entry.notes && opts?.desc?.trim()) entry.notes = opts.desc.trim();
+    }
+
+    if (opts?.supplierAlias?.trim()) entry.supplierAliases.add(opts.supplierAlias.trim());
+    if (opts?.vendingAlias?.trim()) entry.vendingAliases.add(opts.vendingAlias.trim());
+    entry.sources.add(opts?.source || 'Legacy');
+  };
+
+  // 1. Legacy Product Memory (rc_memory)
+  Object.values(memory || {}).forEach((m) => {
+    if (!m || !m.name?.trim()) return;
+    ensureCandidate(m.name, {
+      size: m.size,
+      desc: m.desc,
+      brand: m.brand,
+      pack: m.pack ?? null,
+      barcode: m.code,
+      supplierAlias: m.name.trim(),
+      source: 'Product memory',
+    });
+  });
+
+  // 2. Active & Archived Receipts (items + breakdown splits)
+  const allReceipts: Array<Omit<ReceiptRecord, 'blobs' | 'full'>> = [...receipts];
+  archives.forEach((a) => {
+    if (Array.isArray(a.receipts)) allReceipts.push(...a.receipts);
+  });
+
+  allReceipts.forEach((r) => {
+    if (r.status === 'reading' || r.status === 'queued') return;
+    (r.items || []).forEach((it) => {
+      if (!it.name?.trim()) return;
+      if (Array.isArray(it.breakdown) && it.breakdown.some((b) => b.name.trim() && b.units > 0)) {
+        it.breakdown.forEach((b) => {
+          if (!b.name.trim() || !(b.units > 0)) return;
+          const bName = b.variant?.trim()
+            ? b.name.toLowerCase().includes(b.variant.trim().toLowerCase())
+              ? b.name.trim()
+              : `${b.name.trim()} - ${b.variant.trim()}`
+            : b.name.trim();
+          ensureCandidate(bName, {
+            size: b.size || it.size,
+            brand: it.brand,
+            source: 'Receipt breakdown',
+            keepExactName: true,
+          });
+        });
+      } else {
+        ensureCandidate(it.name, {
+          size: it.size,
+          desc: it.desc,
+          brand: it.brand,
+          pack: it.pack,
+          barcode: it.code,
+          supplierAlias: it.name.trim(),
+          source: 'Supplier receipts',
+        });
+      }
+    });
+  });
+
+  // 3. Stock Edits (manual/carried stock items)
+  const allStockEdits: Array<VendingWorkspaceData['stockEdits']> = [vendingData.stockEdits || {}];
+  archives.forEach((a) => {
+    if (a.vending?.stockEdits) allStockEdits.push(a.vending.stockEdits);
+  });
+  allStockEdits.forEach((edits) => {
+    Object.entries(edits || {}).forEach(([k, v]) => {
+      if (!v || k.startsWith('__raw__:')) return;
+      if (v.productName?.trim()) {
+        ensureCandidate(v.productName, {
+          size: v.sizeLabel,
+          source: 'Stock ledger',
+          keepExactName: true,
+        });
+      }
+    });
+  });
+
+  // 4. Vending sales + mappings to enrich vendingAliases
+  const allMappings: Record<string, string> = {};
+  archives
+    .slice()
+    .reverse()
+    .forEach((a) => Object.assign(allMappings, a.vending?.mappings || {}));
+  Object.assign(allMappings, vendingData.mappings || {});
+
+  const allSales = [
+    ...(vendingData.sales || []),
+    ...archives.flatMap((a) => a.vending?.sales || []),
+  ];
+  const distinctMachineNames = new Set<string>();
+  allSales.forEach((s) => {
+    const nm = (s.productClean || s.productRaw || '').trim();
+    if (nm) distinctMachineNames.add(nm);
+  });
+
+  distinctMachineNames.forEach((vmName) => {
+    const rawTarget = allMappings[vmName];
+    const skuTarget = allMappings[`${SKU_MAP_PREFIX}${vmName}`];
+    if (skuTarget && skuTarget.includes('::') && !skuTarget.startsWith('__')) {
+      const [pkPart, szPart] = skuTarget.split('::');
+      const key = `${normCatalogText(pkPart)}::${szPart}`;
+      const existing = candMap.get(key);
+      if (existing) {
+        existing.vendingAliases.add(vmName);
+        existing.sources.add('Vending mapping');
+        return;
+      }
+    }
+    if (rawTarget && !rawTarget.startsWith('__')) {
+      const cleaned = cleanProductForStock(rawTarget);
+      const sz = extractSizeWeight(rawTarget);
+      const key = `${normCatalogText(cleaned.productName)}::${sz.sizeKey}`;
+      const existing = candMap.get(key);
+      if (existing) {
+        existing.vendingAliases.add(vmName);
+        existing.sources.add('Vending mapping');
+      }
+    }
+  });
+
+  // Build sorted candidate list with category auto-classification & duplicate detection
+  const results: LegacyImportCandidate[] = [];
+  for (const [key, c] of candMap.entries()) {
+    if (dismissedSet.has(key.toUpperCase())) continue;
+    const cls = classifyReportProduct(c.name, reportPrefs);
+    const matchedExisting = matchCatalogProductForReceiptItem(
+      {
+        code: c.barcode,
+        name: c.name,
+        size: c.sizeLabel,
+        desc: c.notes,
+      },
+      existingProducts,
+      index,
+    );
+    const alreadyRegistered = Boolean(matchedExisting);
+    const subCategory = cls.subCategory;
+    const categoryGroup =
+      subCategory !== 'Uncategorized' ? groupForSubCategory(subCategory) : cls.group;
+
+    results.push({
+      key,
+      selected: !alreadyRegistered,
+      alreadyRegistered,
+      matchedExistingId: matchedExisting?.id,
+      sources: [...c.sources].sort(),
+      name: c.name,
+      sizeLabel: c.sizeLabel,
+      brand: c.brand,
+      categoryGroup,
+      subCategory,
+      defaultPack: c.defaultPack,
+      barcode: c.barcode,
+      supplierAliases: [...c.supplierAliases],
+      vendingAliases: [...c.vendingAliases],
+      notes: c.notes,
+    });
+  }
+
+  return results.sort(
+    (a, b) =>
+      Number(a.alreadyRegistered) - Number(b.alreadyRegistered) ||
+      a.name.localeCompare(b.name) ||
+      a.sizeLabel.localeCompare(b.sizeLabel),
+  );
+}
+
+export function sanitizeProductInputClient(
+  raw: CatalogProductInput,
+): CatalogProductInput {
+  const name = String(raw.name || '').trim();
+  const sz = normalizeCatalogSizeLabel(raw.sizeLabel);
+  const sub = (raw.subCategory || 'Uncategorized') as ProductSubCategory;
+  const grp =
+    sub !== 'Uncategorized'
+      ? groupForSubCategory(sub)
+      : ((raw.categoryGroup || 'Other') as ProductCategoryGroup);
+  const packNum =
+    raw.defaultPack != null && Number.isFinite(Number(raw.defaultPack)) && Number(raw.defaultPack) > 0
+      ? Math.round(Number(raw.defaultPack))
+      : null;
+
+  const dedupeStrings = (arr: string[] | undefined) => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    (arr || []).forEach((s) => {
+      const t = String(s || '').trim();
+      const k = normCatalogText(t);
+      if (t && k && !seen.has(k)) {
+        seen.add(k);
+        out.push(t);
+      }
+    });
+    return out;
+  };
+
+  return {
+    name,
+    sizeLabel: sz.sizeLabel,
+    brand: String(raw.brand || '').trim(),
+    categoryGroup: grp,
+    subCategory: sub,
+    defaultPack: packNum,
+    barcode: String(raw.barcode || '').trim(),
+    supplierAliases: dedupeStrings(raw.supplierAliases),
+    vendingAliases: dedupeStrings(raw.vendingAliases),
+    active: raw.active !== false,
+    notes: String(raw.notes || '').trim(),
+  };
+}
+
+export interface UnlinkedVendingNameCandidate {
+  name: string;
+  normKey: string;
+  sampleRaw: string;
+  unitsSold: number;
+  salesAmount: number;
+  machines: string[];
+  lastSaleDate: string;
+  legacyMappedTarget: string;
+}
+
+const OLD_STOCK_MARKER = '__OLD_STOCK__';
+
+export function collectUnlinkedVendingNames(params: {
+  existingProducts: CatalogProduct[];
+  sales: VendingSaleRow[];
+  archives: WorkspaceArchiveRecord[];
+  mappings: Record<string, string>;
+}): UnlinkedVendingNameCandidate[] {
+  const { existingProducts, sales, archives, mappings } = params;
+  const index = buildCatalogIndex(existingProducts);
+
+  const allMappings: Record<string, string> = {};
+  archives
+    .slice()
+    .reverse()
+    .forEach((a) => Object.assign(allMappings, a.vending?.mappings || {}));
+  Object.assign(allMappings, mappings || {});
+
+  const allSales: VendingSaleRow[] = [
+    ...(sales || []),
+    ...archives.flatMap((a) => a.vending?.sales || []),
+  ];
+
+  const grouped = new Map<
+    string,
+    {
+      name: string;
+      sampleRaw: string;
+      unitsSold: number;
+      salesAmount: number;
+      machines: Set<string>;
+      lastSaleDate: string;
+    }
+  >();
+
+  for (const s of allSales) {
+    if (/fail|error|cancel|refund|unsuccess|not\s*dispens/i.test(s.status || '')) {
+      continue;
+    }
+    const clean = (s.productClean || s.productRaw || '').trim();
+    if (!clean) continue;
+    const nk = normCatalogText(clean);
+    if (!nk) continue;
+
+    let entry = grouped.get(nk);
+    if (!entry) {
+      entry = {
+        name: clean,
+        sampleRaw: (s.productRaw || clean).trim(),
+        unitsSold: 0,
+        salesAmount: 0,
+        machines: new Set<string>(),
+        lastSaleDate: s.dateIso || '',
+      };
+      grouped.set(nk, entry);
+    }
+    entry.unitsSold = Math.round((entry.unitsSold + (s.qty || 0)) * 100) / 100;
+    entry.salesAmount = Math.round((entry.salesAmount + (s.sales || 0)) * 100) / 100;
+    if (s.machine?.trim()) entry.machines.add(s.machine.trim());
+    if (s.dateIso && s.dateIso > entry.lastSaleDate) {
+      entry.lastSaleDate = s.dateIso;
+    }
+  }
+
+  const out: UnlinkedVendingNameCandidate[] = [];
+  for (const [nk, entry] of grouped.entries()) {
+    const skuMap = allMappings[`${SKU_MAP_PREFIX}${entry.name}`];
+    const vendMap = allMappings[entry.name];
+    if (
+      skuMap === IGNORE_SKU_VALUE ||
+      skuMap === OLD_STOCK_MARKER ||
+      vendMap === OLD_STOCK_MARKER ||
+      vendMap === IGNORE_SKU_VALUE
+    ) {
+      continue;
+    }
+
+    const matched = matchCatalogProductForVendingName(
+      entry.name,
+      allMappings,
+      existingProducts,
+      index,
+    );
+    if (matched) continue;
+
+    const legacyTarget =
+      (skuMap && !skuMap.startsWith('__') && !skuMap.startsWith('cat:') ? skuMap : '') ||
+      (vendMap && !vendMap.startsWith('__') && !vendMap.startsWith('cat:') ? vendMap : '');
+
+    out.push({
+      name: entry.name,
+      normKey: nk,
+      sampleRaw: entry.sampleRaw,
+      unitsSold: entry.unitsSold,
+      salesAmount: entry.salesAmount,
+      machines: [...entry.machines].sort(),
+      lastSaleDate: entry.lastSaleDate,
+      legacyMappedTarget: legacyTarget,
+    });
+  }
+
+  return out.sort((a, b) => b.unitsSold - a.unitsSold || a.name.localeCompare(b.name));
+}
+
+export async function exportCatalogProductsXlsx(
+  exportedProducts: CatalogProduct[],
+  allProducts: CatalogProduct[],
+  filterSummary?: string,
+): Promise<string> {
+  const productHead: SheetCell[] = [
+    'ID',
+    'Product Name',
+    'Size / Weight',
+    'Brand',
+    'Category Group',
+    'Sub-Category',
+    'Default Pack',
+    'Barcode',
+    'Status',
+    'Supplier Aliases',
+    'Vending Aliases',
+    'Notes',
+  ];
+
+  const productRows: SheetCell[][] = exportedProducts.map((p) => [
+    p.id,
+    p.name,
+    p.sizeLabel || 'Standard',
+    p.brand || '',
+    p.categoryGroup,
+    p.subCategory,
+    p.defaultPack ?? '',
+    p.barcode || '',
+    p.active ? 'Active' : 'Archived',
+    (p.supplierAliases || []).join(', '),
+    (p.vendingAliases || []).join(', '),
+    p.notes || '',
+  ]);
+
+  // Category Summary sheet
+  const catMap = new Map<
+    string,
+    {
+      group: string;
+      sub: string;
+      total: number;
+      active: number;
+      archived: number;
+      withBarcode: number;
+      missingSizeOrPack: number;
+    }
+  >();
+  for (const p of exportedProducts) {
+    const key = `${p.categoryGroup}\t${p.subCategory}`;
+    let row = catMap.get(key);
+    if (!row) {
+      row = {
+        group: p.categoryGroup,
+        sub: p.subCategory,
+        total: 0,
+        active: 0,
+        archived: 0,
+        withBarcode: 0,
+        missingSizeOrPack: 0,
+      };
+      catMap.set(key, row);
+    }
+    row.total++;
+    if (p.active) row.active++;
+    else row.archived++;
+    if (p.barcode?.trim()) row.withBarcode++;
+    if (
+      p.defaultPack == null ||
+      !p.sizeLabel ||
+      p.sizeLabel.toLowerCase() === 'standard'
+    ) {
+      row.missingSizeOrPack++;
+    }
+  }
+
+  const catSorted = [...catMap.values()].sort(
+    (a, b) => a.group.localeCompare(b.group) || a.sub.localeCompare(b.sub),
+  );
+  const catHead: SheetCell[] = [
+    'Category Group',
+    'Sub-Category',
+    'Total Products',
+    'Active',
+    'Archived',
+    'With Barcode',
+    'Missing Size / Pack',
+  ];
+  const catDataStart = 2;
+  const catDataEnd = catDataStart + Math.max(0, catSorted.length - 1);
+  const catRows: SheetCell[][] = catSorted.map((c) => [
+    c.group,
+    c.sub,
+    c.total,
+    c.active,
+    c.archived,
+    c.withBarcode,
+    c.missingSizeOrPack,
+  ]);
+  const catTotalRow: SheetCell[] = catSorted.length
+    ? [
+        'Total',
+        filterSummary ? `Filter: ${filterSummary}` : `All (${allProducts.length} in DB)`,
+        { f: `SUM(C${catDataStart}:C${catDataEnd})`, v: exportedProducts.length },
+        {
+          f: `SUM(D${catDataStart}:D${catDataEnd})`,
+          v: catSorted.reduce((a, c) => a + c.active, 0),
+        },
+        {
+          f: `SUM(E${catDataStart}:E${catDataEnd})`,
+          v: catSorted.reduce((a, c) => a + c.archived, 0),
+        },
+        {
+          f: `SUM(F${catDataStart}:F${catDataEnd})`,
+          v: catSorted.reduce((a, c) => a + c.withBarcode, 0),
+        },
+        {
+          f: `SUM(G${catDataStart}:G${catDataEnd})`,
+          v: catSorted.reduce((a, c) => a + c.missingSizeOrPack, 0),
+        },
+      ]
+    : ['Total', '', 0, 0, 0, 0, 0];
+
+  // Alias Directory sheet
+  const aliasHead: SheetCell[] = [
+    'Product ID',
+    'Canonical Product',
+    'Category',
+    'Alias Type',
+    'Alias / Source Name',
+  ];
+  const aliasRows: SheetCell[][] = [];
+  for (const p of exportedProducts) {
+    const label = formatCatalogProductLabel(p);
+    for (const a of p.supplierAliases || []) {
+      aliasRows.push([p.id, label, p.subCategory, 'Supplier / Receipt', a]);
+    }
+    for (const a of p.vendingAliases || []) {
+      aliasRows.push([p.id, label, p.subCategory, 'Vending Machine', a]);
+    }
+  }
+
+  const specs: ExcelSheetSpec[] = [
+    {
+      name: 'Master Products',
+      rows: [productHead, ...productRows],
+      widths: [8, 28, 15, 16, 16, 24, 13, 18, 11, 34, 34, 28],
+      fmts: { 0: '#,##0', 6: '#,##0' },
+      wrap: [9, 10, 11],
+      freeze: 1,
+      filter: productRows.length + 1,
+    },
+    {
+      name: 'Category Summary',
+      rows: [catHead, ...catRows, catTotalRow],
+      widths: [18, 28, 16, 12, 12, 14, 18],
+      fmts: { 2: '#,##0', 3: '#,##0', 4: '#,##0', 5: '#,##0', 6: '#,##0' },
+      freeze: 1,
+      totalRow: true,
+    },
+    {
+      name: 'Alias Directory',
+      rows: [aliasHead, ...aliasRows],
+      widths: [12, 34, 24, 20, 40],
+      fmts: { 0: '#,##0' },
+      freeze: 1,
+      filter: aliasRows.length + 1,
+    },
+  ];
+
+  const stamp = new Date().toISOString().slice(0, 10);
+  const fn = `Master-Product-Catalog_${stamp}.xlsx`;
+  triggerDownload(fn, await buildXlsx(specs));
+  return fn;
+}
+
+===== FILE: src/services/rbacDefaults.ts =====
+import type {
+  AppConfig,
+  RaciCode,
+  RaciMatrix,
+  RaciModuleId,
+  RbacMatrix,
+  RoleId,
+} from '../types/app.ts';
+
+export const ROLE_LABELS: Record<RoleId, string> = {
+  superadmin: 'Super Admin',
+  admin: 'Admin',
+  manager: 'Manager',
+  staff: 'Staff',
+  viewer: 'Auditor',
+  guest: 'Guest (Pending)',
+};
+
+export const DEFAULT_RBAC: RbacMatrix = {
+  superadmin: {
+    'tab.receipts': true,
+    'tab.products': true,
+    'tab.statements': true,
+    'tab.vending': true,
+    'tab.stock': true,
+    'tab.match': true,
+    'tab.reports': true,
+    'tab.remarks': true,
+    'tab.backup': true,
+    'tab.setup': true,
+    'tab.admin': true,
+    'act.edit': true,
+    'act.manageProducts': true,
+    'act.export': true,
+    'act.delete': true,
+    'act.manageUsers': true,
+    'act.manageRbac': true,
+    'act.viewAudit': true,
+    'act.exportAudit': true,
+    'act.clearAudit': true,
+    'act.manageConfig': true,
+    'act.resetWorkspace': true,
+  },
+  admin: {
+    'tab.receipts': true,
+    'tab.products': true,
+    'tab.statements': true,
+    'tab.vending': true,
+    'tab.stock': true,
+    'tab.match': true,
+    'tab.reports': true,
+    'tab.remarks': true,
+    'tab.backup': true,
+    'tab.setup': false,
+    'tab.admin': true,
+    'act.edit': true,
+    'act.manageProducts': true,
+    'act.export': true,
+    'act.delete': true,
+    'act.manageUsers': true,
+    'act.manageRbac': false,
+    'act.viewAudit': true,
+    'act.exportAudit': true,
+    'act.clearAudit': false,
+    'act.manageConfig': true,
+    'act.resetWorkspace': false,
+  },
+  manager: {
+    'tab.receipts': true,
+    'tab.products': true,
+    'tab.statements': true,
+    'tab.vending': true,
+    'tab.stock': true,
+    'tab.match': true,
+    'tab.reports': true,
+    'tab.remarks': true,
+    'tab.backup': false,
+    'tab.setup': false,
+    'tab.admin': true,
+    'act.edit': true,
+    'act.manageProducts': true,
+    'act.export': true,
+    'act.delete': true,
+    'act.manageUsers': false,
+    'act.manageRbac': false,
+    'act.viewAudit': true,
+    'act.exportAudit': true,
+    'act.clearAudit': false,
+    'act.manageConfig': false,
+    'act.resetWorkspace': false,
+  },
+  staff: {
+    'tab.receipts': true,
+    'tab.products': true,
+    'tab.statements': true,
+    'tab.vending': true,
+    'tab.stock': true,
+    'tab.match': true,
+    'tab.reports': true,
+    'tab.remarks': true,
+    'tab.backup': false,
+    'tab.setup': false,
+    'tab.admin': false,
+    'act.edit': true,
+    'act.manageProducts': false,
+    'act.export': true,
+    'act.delete': false,
+    'act.manageUsers': false,
+    'act.manageRbac': false,
+    'act.viewAudit': false,
+    'act.exportAudit': false,
+    'act.clearAudit': false,
+    'act.manageConfig': false,
+    'act.resetWorkspace': false,
+  },
+  viewer: {
+    'tab.receipts': true,
+    'tab.products': true,
+    'tab.statements': true,
+    'tab.vending': true,
+    'tab.stock': true,
+    'tab.match': true,
+    'tab.reports': true,
+    'tab.remarks': true,
+    'tab.backup': false,
+    'tab.setup': false,
+    'tab.admin': true,
+    'act.edit': false,
+    'act.manageProducts': false,
+    'act.export': false,
+    'act.delete': false,
+    'act.manageUsers': false,
+    'act.manageRbac': false,
+    'act.viewAudit': true,
+    'act.exportAudit': true,
+    'act.clearAudit': false,
+    'act.manageConfig': false,
+    'act.resetWorkspace': false,
+  },
+  guest: {
+    'tab.receipts': true,
+    'tab.products': true,
+    'tab.statements': true,
+    'tab.vending': true,
+    'tab.stock': true,
+    'tab.match': true,
+    'tab.reports': true,
+    'tab.remarks': true,
+    'tab.backup': false,
+    'tab.setup': false,
+    'tab.admin': false,
+    'act.edit': false,
+    'act.manageProducts': false,
+    'act.export': false,
+    'act.delete': false,
+    'act.manageUsers': false,
+    'act.manageRbac': false,
+    'act.viewAudit': false,
+    'act.exportAudit': false,
+    'act.clearAudit': false,
+    'act.manageConfig': false,
+    'act.resetWorkspace': false,
+  },
+};
+
+export interface RaciModuleDef {
+  id: RaciModuleId;
+  group: 'Operations' | 'Reconciliation' | 'Administration';
+  label: string;
+  desc: string;
+}
+
+export const RACI_MODULES: RaciModuleDef[] = [
+  { id: 'mod.receipts', group: 'Operations', label: 'Supplier Receipts', desc: 'Upload, AI read, verify & archive supplier bills' },
+  { id: 'mod.products', group: 'Operations', label: 'Master Product Catalog', desc: 'Create, edit, import & merge SKU catalog' },
+  { id: 'mod.statements', group: 'Operations', label: 'Bank Statements', desc: 'Parse bank PDFs, categorize & verify balances' },
+  { id: 'mod.vending', group: 'Operations', label: 'Vending Sales', desc: 'Import vending machine CSV/XLSX & map names' },
+  { id: 'mod.stock', group: 'Operations', label: 'Stock Inventory', desc: 'Opening stock, restock units & physical counts' },
+  { id: 'mod.match', group: 'Reconciliation', label: 'Match Payments', desc: 'Reconcile supplier receipts against bank debits' },
+  { id: 'mod.reports', group: 'Reconciliation', label: 'Reports & Analytics', desc: 'Monthly P&L, category breakdown & PDF/Excel exports' },
+  { id: 'mod.remarks', group: 'Reconciliation', label: 'Remarks & Assessment', desc: 'Workspace readiness remarks, known gaps & follow-up notes' },
+  { id: 'mod.config', group: 'Administration', label: 'App Name, Theme & Settings', desc: 'Branding, currency, timeout & workspace config' },
+  { id: 'mod.users', group: 'Administration', label: 'Team Users & Approvals', desc: 'Approve new sign-ins, assign roles & disable users' },
+  { id: 'mod.rbac', group: 'Administration', label: 'Roles & RACI Matrix', desc: 'Define menu access & RACI responsibilities' },
+  { id: 'mod.setup', group: 'Administration', label: 'AI Setup & Connections', desc: 'Gemini model checks & cloud workspace setup' },
+  { id: 'mod.backup', group: 'Administration', label: 'Backup & Restore', desc: 'Export/restore local brand & category rules' },
+  { id: 'mod.audit', group: 'Administration', label: 'Audit Trail', desc: 'Inspect, export & clear workspace audit logs' },
+  { id: 'mod.reset', group: 'Administration', label: 'Clear Month / Reset Database', desc: 'Destructive monthly clear & full database reset' },
+];
+
+export const DEFAULT_RACI: RaciMatrix = {
+  'mod.receipts': { superadmin: 'A', admin: 'A', manager: 'R', staff: 'R', viewer: 'I', guest: 'I' },
+  'mod.products': { superadmin: 'A', admin: 'A', manager: 'R', staff: 'I', viewer: 'I', guest: 'I' },
+  'mod.statements': { superadmin: 'A', admin: 'A', manager: 'R', staff: 'R', viewer: 'I', guest: 'I' },
+  'mod.vending': { superadmin: 'A', admin: 'A', manager: 'R', staff: 'R', viewer: 'I', guest: 'I' },
+  'mod.stock': { superadmin: 'A', admin: 'A', manager: 'R', staff: 'R', viewer: 'I', guest: 'I' },
+  'mod.match': { superadmin: 'A', admin: 'A', manager: 'R', staff: 'C', viewer: 'I', guest: 'I' },
+  'mod.reports': { superadmin: 'A', admin: 'A', manager: 'R', staff: 'C', viewer: 'C', guest: 'I' },
+  'mod.remarks': { superadmin: 'A', admin: 'A', manager: 'R', staff: 'C', viewer: 'I', guest: 'I' },
+  'mod.config': { superadmin: 'A', admin: 'R', manager: '-', staff: '-', viewer: '-', guest: '-' },
+  'mod.users': { superadmin: 'A', admin: 'R', manager: '-', staff: '-', viewer: '-', guest: '-' },
+  'mod.rbac': { superadmin: 'A', admin: 'C', manager: '-', staff: '-', viewer: '-', guest: '-' },
+  'mod.setup': { superadmin: 'A', admin: '-', manager: '-', staff: '-', viewer: '-', guest: '-' },
+  'mod.backup': { superadmin: 'A', admin: 'R', manager: '-', staff: '-', viewer: '-', guest: '-' },
+  'mod.audit': { superadmin: 'A', admin: 'R', manager: 'C', staff: '-', viewer: 'R', guest: '-' },
+  'mod.reset': { superadmin: 'A', admin: '-', manager: '-', staff: '-', viewer: '-', guest: '-' },
+};
+
+const isVisible = (code: RaciCode | undefined): boolean => Boolean(code && code !== '-');
+const isExec = (code: RaciCode | undefined): boolean => code === 'A' || code === 'R';
+const isOwner = (code: RaciCode | undefined): boolean => code === 'A';
+
+export function applyRaciToRbac(raci: RaciMatrix, base?: RbacMatrix): RbacMatrix {
+  const next = structuredClone(base || DEFAULT_RBAC);
+  (Object.keys(next) as RoleId[]).forEach((role) => {
+    const g = (mod: RaciModuleId): RaciCode => raci[mod]?.[role] || '-';
+
+    next[role]['tab.receipts'] = isVisible(g('mod.receipts'));
+    next[role]['tab.products'] = isVisible(g('mod.products'));
+    next[role]['tab.statements'] = isVisible(g('mod.statements'));
+    next[role]['tab.vending'] = isVisible(g('mod.vending'));
+    next[role]['tab.stock'] = isVisible(g('mod.stock'));
+    next[role]['tab.match'] = isVisible(g('mod.match'));
+    next[role]['tab.reports'] = isVisible(g('mod.reports'));
+    next[role]['tab.remarks'] = isVisible(g('mod.remarks'));
+
+    next[role]['act.manageConfig'] = isExec(g('mod.config'));
+    next[role]['act.manageUsers'] = isExec(g('mod.users'));
+    next[role]['act.manageRbac'] = isOwner(g('mod.rbac'));
+    next[role]['tab.setup'] = isExec(g('mod.setup'));
+    next[role]['tab.backup'] = isExec(g('mod.backup'));
+    next[role]['act.viewAudit'] = isVisible(g('mod.audit'));
+    next[role]['act.exportAudit'] = g('mod.audit') === 'A' || g('mod.audit') === 'R' || g('mod.audit') === 'C';
+    next[role]['act.clearAudit'] = isOwner(g('mod.audit'));
+    next[role]['act.resetWorkspace'] = isOwner(g('mod.reset')) || isExec(g('mod.reset'));
+
+    next[role]['tab.admin'] =
+      next[role]['act.manageConfig'] ||
+      next[role]['act.manageUsers'] ||
+      next[role]['act.manageRbac'] ||
+      next[role]['tab.setup'] ||
+      next[role]['tab.backup'] ||
+      next[role]['act.viewAudit'];
+
+    const opsMods: RaciModuleId[] = ['mod.receipts', 'mod.statements', 'mod.vending', 'mod.stock', 'mod.match'];
+    next[role]['act.edit'] = opsMods.some((m) => isExec(g(m)));
+    next[role]['act.delete'] = opsMods.some((m) => isOwner(g(m))) || isOwner(g('mod.products')) || isExec(g('mod.reset'));
+    next[role]['act.manageProducts'] = isExec(g('mod.products'));
+    next[role]['act.export'] =
+      isExec(g('mod.reports')) ||
+      g('mod.reports') === 'C' ||
+      opsMods.some((m) => isExec(g(m)));
+  });
+
+  // Safety lock: Super Admin retains all governance & core permissions
+  (Object.keys(next.superadmin) as Array<keyof typeof next.superadmin>).forEach((perm) => {
+    next.superadmin[perm] = true;
+  });
+  return next;
+}
+
+export const DEFAULT_CONFIG: AppConfig = {
+  appName: 'Office Paperwork Helper',
+  theme: 'system',
+  themeEnabled: true,
+  accentTheme: 'teal',
+  defaultTab: 'receipts',
+  envLabel: '',
+  currency: 'RM',
+  timeoutMins: 30,
+  maxFail: 5,
+  lockMins: 5,
+  minPwLen: 6,
+  auditCap: 1000,
+  logExports: true,
+  logDenied: true,
+};
+
+===== FILE: src/services/receiptLogic.ts =====
+import * as pdfjsLib from 'pdfjs-dist';
+import type {
+  BrandRule,
+  CatalogProduct,
+  MemoryItem,
+  ReceiptHeader,
+  ReceiptItem,
+  ReceiptItemBreakdown,
+  ReceiptRecord,
+} from '../types/app';
+import {
+  computeReceiptPaidLineAmounts,
+  extractSizeWeight,
+  formatCatalogProductLabel,
+  matchCatalogProductForReceiptItem,
+  receiptItemCostPerUnit,
+} from './stockCore';
+import {
+  buildCsv,
+  buildXlsx,
+  fmtMoney,
+  idbGetAll,
+  idbReplaceAll,
+  longDateTime,
+  lsGet,
+  lsSet,
+  near,
+  round2,
+  triggerDownload,
+  type ExcelSheetSpec,
+  type SheetCell,
+} from './storage';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
+  'pdfjs-dist/build/pdf.worker.min.mjs',
+  import.meta.url,
+).toString();
+
+export const RECEIPTS_DB = 'supplier_receipts_session';
+export const RECEIPTS_STORE = 'receipts';
+
+export const RECEIPT_FIELDS: {
+  key: keyof ReceiptHeader;
+  label: string;
+  type: 'text' | 'date' | 'num';
+  span?: number;
+}[] = [
+  { key: 'supplier', label: 'Supplier / shop', type: 'text', span: 2 },
+  { key: 'regNo', label: 'Company reg. no', type: 'text' },
+  { key: 'receiptNo', label: 'Receipt / invoice no', type: 'text', span: 2 },
+  { key: 'date', label: 'Date', type: 'date' },
+  { key: 'time', label: 'Time', type: 'text' },
+  { key: 'payment', label: 'Payment', type: 'text' },
+  { key: 'branch', label: 'Branch / address', type: 'text', span: 3 },
+  { key: 'totalQty', label: 'Total qty (printed)', type: 'num' },
+  { key: 'subtotal', label: 'Subtotal', type: 'num' },
+  { key: 'discount', label: 'Discount', type: 'num' },
+  { key: 'tax', label: 'Tax', type: 'num' },
+  { key: 'rounding', label: 'Rounding', type: 'num' },
+  { key: 'total', label: 'Total', type: 'num' },
+  { key: 'cash', label: 'Cash paid', type: 'num' },
+  { key: 'change', label: 'Change', type: 'num' },
+  { key: 'notes', label: 'Notes', type: 'text', span: 3 },
+];
+
+export const RECEIPT_PROMPT = `You are reading ONE purchase receipt or invoice from a shop or supplier in Malaysia (Malay and English). The picture may be a crumpled thermal receipt, a phone photo, rotated, faded, or a scan on a larger page. Read it carefully.
+
+Reply with ONLY one JSON object, nothing else, in exactly this shape:
+{"supplier": string|null, "reg_no": string|null, "branch": string|null, "receipt_no": string|null, "date": "YYYY-MM-DD"|null, "time": "HH:MM"|null, "payment_method": string|null, "items": [{"code": string|null, "name": string, "brand": string|null, "size": string|null, "qty": number|null, "unit_price": number|null, "amount": number|null}], "total_qty": number|null, "subtotal": number|null, "discount": number|null, "tax": number|null, "rounding": number|null, "total": number|null, "cash_paid": number|null, "change": number|null, "notes": string|null}
+
+Rules:
+- You may be given several pictures. They are consecutive parts of the SAME receipt, top part first. If the bottom of one picture repeats the first lines of the next, list those lines once. Return one JSON object for the whole receipt.
+- Copy text exactly as printed. Do not translate, correct spelling or shorten product names.
+- Numbers are plain JSON numbers: no "RM", no commas. Rounding can be negative.
+- Dates in Malaysia are day-month-year: 04-11-26 means 4 November 2026 and is returned as 2026-11-04. Time is 24-hour.
+- supplier is the shop or company name at the top. receipt_no is the receipt or invoice number. branch is the outlet or address line(s).
+- One entry in items per purchased line, in printed order. If the quantity and unit price are printed on a second line under the product name (for example "2 x 32.95" or "@4 X RM 30.99"), put them in that same item. code is the product, barcode or PLU number printed with the item, otherwise null. brand is the product brand name if printed or clearly recognizable in the item line (for example "Milo", "100Plus", "Nescafe", "Coca-Cola", "Gardenia"), otherwise null. size is the unit weight, volume, or size if printed on the item line (for example "240ml", "60g", "1.5L", "325ml"), otherwise null.
+- total is the final amount payable (the "TOTAL" or "NET TOTAL" line). subtotal is the amount before rounding, discount or tax. total_qty is the printed "TOTAL QTY" or "No of Items", otherwise null.
+- Use null for anything that is not printed or that you cannot read. Never guess and never calculate a value that is not printed.
+- notes: any other reference number printed on the receipt, and a short remark for any part you could not read. Otherwise null.
+- If the picture is not a receipt or invoice, reply {"error":"not a receipt"}.`;
+
+export const AI_ERR_TEXT: Record<string, string> = {
+  no_key: 'AI is not configured yet. Add GEMINI_API_KEY in Settings > Secrets or check the Setup tab.',
+  bad_key: 'The provider did not accept the API key. Check Settings > Secrets or the Setup tab.',
+  no_credit: 'Your AI account has no credit or quota. Add billing with the provider.',
+  network: 'The page could not reach the AI service. Check the internet connection.',
+  bad_model: 'The provider does not recognise the model name. Check the Setup tab.',
+  not_granted: 'AI access was not allowed for this page.',
+  rate_limited: 'Too many requests, or your AI usage limit was reached. Wait a little, then press Read again.',
+  invalid_json: 'The AI answer could not be turned into data. Press Read again.',
+  image_rejected: 'This picture could not be used. Try a clearer JPG or PNG.',
+  upstream_error: 'The connection to the AI provider failed. Press Read again.',
+  timeout: 'AI reading timed out because the service took too long. Press Read again.',
+  too_many_parts: 'Too many pictures were joined into one receipt to read at once.',
+  offline: 'No internet connection right now. Connect to the internet to run AI reading, or enter items manually offline.',
+};
+
+export function loadBrands(): BrandRule[] {
+  try {
+    const a = JSON.parse(lsGet('rc_brands') || 'null');
+    if (
+      Array.isArray(a) &&
+      a.every((x) => x && typeof x.k === 'string' && typeof x.n === 'string')
+    ) {
+      return a;
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+export function saveBrands(brands: BrandRule[]): void {
+  lsSet('rc_brands', JSON.stringify(brands));
+}
+
+export const normBrandText = (s: string): string =>
+  ' ' +
+  String(s || '')
+    .toUpperCase()
+    .replace(/\s*&\s*/g, '&')
+    .replace(/['â€™`]/g, '')
+    .replace(/[^A-Z0-9&]+/g, ' ')
+    .trim() +
+  ' ';
+
+export function guessBrand(name: string, brands: BrandRule[]): string {
+  const t = normBrandText(name);
+  let best: { n: string; len: number; pos: number } | null = null;
+  for (const b of brands) {
+    const k = normBrandText(b.k);
+    if (!k.trim() || !b.n) continue;
+    const pos = t.indexOf(k);
+    if (pos >= 0 && (!best || k.length > best.len || (k.length === best.len && pos < best.pos))) {
+      best = { n: b.n, len: k.length, pos };
+    }
+  }
+  return best ? best.n : '';
+}
+
+export function loadDismissedBrands(): Set<string> {
+  try {
+    const a = JSON.parse(lsGet('rc_brands_dismissed') || 'null');
+    if (Array.isArray(a)) {
+      return new Set(a.map((x) => normBrandText(String(x || '')).trim()).filter(Boolean));
+    }
+  } catch {
+    // ignore
+  }
+  return new Set();
+}
+
+export function saveDismissedBrands(keys: Set<string>): void {
+  lsSet('rc_brands_dismissed', JSON.stringify([...keys]));
+}
+
+export function deriveBrandRuleFromItem(item: ReceiptItem): BrandRule | null {
+  const brand = String(item.brand || '').trim();
+  const name = String(item.name || '').trim();
+  if (!brand || !name) return null;
+
+  const normBrand = normBrandText(brand).trim();
+  if (!normBrand || normBrand.length < 2 || /^\d+$/.test(normBrand)) return null;
+
+  const normName = normBrandText(name);
+  if (normName.includes(` ${normBrand} `)) {
+    return { k: normBrand, n: brand };
+  }
+
+  const brandWords = normBrand.split(/\s+/).filter((w) => w.length >= 3);
+  for (const w of brandWords) {
+    if (normName.includes(` ${w} `)) {
+      return { k: w, n: brand };
+    }
+  }
+
+  const cleanedName = name
+    .toUpperCase()
+    .replace(/Ã—/g, 'X')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\b\d+(?:\.\d+)?\s*(?:[X*]\s*\d+(?:\.\d+)?)+\s*(?:ML|L|KG|GM|G|OZ)?\b/g, ' ')
+    .replace(/\b\d+(?:\.\d+)?\s*(?:ML|L|KG|GM|G|OZ)\b/g, ' ')
+    .replace(/\b\d+\s*['â€™`]?\s*S\b/g, ' ')
+    .replace(/\b(?:CTN|CARTON|CASE|PEK|PACK|PKT|PKTS|NO RETURN)\b/g, ' ');
+
+  const tokens = normBrandText(cleanedName)
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length >= 2 && !/^\d+$/.test(t));
+
+  const fallbackKw = tokens.slice(0, 2).join(' ').trim();
+  if (!fallbackKw || fallbackKw.length < 2) return null;
+  return { k: fallbackKw, n: brand };
+}
+
+export function findRedundantBrandIndices(brands: BrandRule[]): Set<number> {
+  const redundant = new Set<number>();
+  const seenKw = new Map<string, number>();
+
+  brands.forEach((b, idx) => {
+    const nk = normBrandText(b.k).trim();
+    if (!nk) {
+      redundant.add(idx);
+      return;
+    }
+    if (seenKw.has(nk)) {
+      redundant.add(idx);
+      return;
+    }
+    seenKw.set(nk, idx);
+  });
+
+  for (let i = 0; i < brands.length; i++) {
+    if (redundant.has(i)) continue;
+    const ki = normBrandText(brands[i].k);
+    const ni = normBrandText(brands[i].n).trim();
+    if (!ki.trim() || !ni) continue;
+
+    for (let j = 0; j < brands.length; j++) {
+      if (i === j || redundant.has(j)) continue;
+      const kj = normBrandText(brands[j].k);
+      const nj = normBrandText(brands[j].n).trim();
+      if (!kj.trim() || ni !== nj) continue;
+      // If shorter/broader keyword kj already matches keyword ki for the exact same brand name, i is redundant
+      if (ki !== kj && ki.includes(kj) && kj.trim().length <= ki.trim().length) {
+        redundant.add(i);
+        break;
+      }
+    }
+  }
+
+  return redundant;
+}
+
+export function dedupeRedundantBrands(brands: BrandRule[]): {
+  next: BrandRule[];
+  removedCount: number;
+} {
+  const redundant = findRedundantBrandIndices(brands);
+  const next = brands.filter((_, idx) => !redundant.has(idx));
+  return { next, removedCount: brands.length - next.length };
+}
+
+export function mergeBrandsFromReceipts(
+  receipts: ReceiptRecord[],
+  currentBrands: BrandRule[],
+  dismissedKeys: Set<string>,
+): { next: BrandRule[]; addedCount: number } {
+  const existingKw = new Set(
+    currentBrands.map((b) => normBrandText(b.k).trim()).filter(Boolean),
+  );
+  const additions: BrandRule[] = [];
+
+  for (const r of receipts) {
+    if (r.status === 'reading' || r.status === 'queued') continue;
+    for (const it of r.items || []) {
+      const candidate = deriveBrandRuleFromItem(it);
+      if (!candidate) continue;
+      const nk = normBrandText(candidate.k).trim();
+      if (!nk || dismissedKeys.has(nk) || existingKw.has(nk)) continue;
+
+      // Skip if an existing rule already matches this item name with the same standard brand name
+      const alreadyMatched = guessBrand(it.name, currentBrands.concat(additions));
+      if (
+        alreadyMatched &&
+        normBrandText(alreadyMatched).trim() === normBrandText(candidate.n).trim()
+      ) {
+        continue;
+      }
+
+      existingKw.add(nk);
+      additions.push(candidate);
+    }
+  }
+
+  if (!additions.length) {
+    return { next: currentBrands, addedCount: 0 };
+  }
+  return {
+    next: [...currentBrands, ...additions],
+    addedCount: additions.length,
+  };
+}
+
+export function loadMemory(): Record<string, MemoryItem> {
+  try {
+    const o = JSON.parse(lsGet('rc_memory') || '{}');
+    return o && typeof o === 'object' && !Array.isArray(o) ? o : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveMemory(mem: Record<string, MemoryItem>): void {
+  lsSet('rc_memory', JSON.stringify(mem));
+}
+
+export const memKey = (n: string): string => 'n:' + normBrandText(n).trim();
+
+export function memFind(
+  it: ReceiptItem,
+  memory: Record<string, MemoryItem>,
+): MemoryItem | null {
+  if (!it.name && !it.code) return null;
+  if (it.code) {
+    for (const k in memory) {
+      if (memory[k].code === it.code) return memory[k];
+    }
+  }
+  return it.name ? memory[memKey(it.name)] || null : null;
+}
+
+export function applyMem(
+  it: ReceiptItem,
+  memory: Record<string, MemoryItem>,
+): ReceiptItem {
+  const m = memFind(it, memory);
+  if (!m) return it;
+  const next = { ...it };
+  if (m.pack && m.pack > 0 && (next.pack == null || next.packAuto)) {
+    next.pack = m.pack;
+    next.packAuto = true;
+  }
+  if (m.brand && (!next.brand || next.brandAuto)) {
+    next.brand = m.brand;
+    next.brandAuto = true;
+  }
+  if (m.size && (!next.size || next.sizeAuto)) {
+    next.size = m.size;
+    next.sizeAuto = true;
+  }
+  if (m.desc && !next.desc) {
+    next.desc = m.desc;
+  }
+  return next;
+}
+
+export function memRemember(
+  it: ReceiptItem,
+  memory: Record<string, MemoryItem>,
+): Record<string, MemoryItem> | null {
+  if (!it.name) return null;
+  const key = memKey(it.name);
+  const e: MemoryItem = { ...(memory[key] || { name: it.name }) };
+  let changed = !memory[key];
+  if (it.code && e.code !== it.code) {
+    e.code = it.code;
+    changed = true;
+  }
+  if (it.pack && it.pack > 0 && !it.packAuto && e.pack !== it.pack) {
+    e.pack = it.pack;
+    changed = true;
+  }
+  if (it.brand && !it.brandAuto && e.brand !== it.brand) {
+    e.brand = it.brand;
+    changed = true;
+  }
+  const sz = (it.size || '').trim();
+  if (sz && !it.sizeAuto && e.size !== sz) {
+    e.size = sz;
+    changed = true;
+  }
+  if (it.desc && e.desc !== it.desc) {
+    e.desc = it.desc;
+    changed = true;
+  }
+  if (!(e.pack || e.brand || e.size || e.desc) || !changed) return null;
+  return { ...memory, [key]: e };
+}
+
+export interface PackCandidate {
+  n: number;
+  why: string;
+  strong: boolean;
+}
+
+export function packCandidates(name: string): PackCandidate[] {
+  const s = String(name || '')
+    .toUpperCase()
+    .replace(/Ã—/g, 'X')
+    .replace(/(\d)O(?=\d|G\b|ML\b|KG\b)/g, '$10');
+  const out: PackCandidate[] = [];
+  const add = (n: number, why: string, strong: boolean) => {
+    const r = Math.round(n);
+    if (r >= 1 && r <= 1000 && !out.some((o) => o.n === r)) {
+      out.push({ n: r, why: String(why).trim(), strong });
+    }
+  };
+
+  let m: RegExpMatchArray | null;
+  if (
+    (m = s.match(
+      /(?<![A-Z0-9.])\d+(?:\.\d+)?\s*(?:ML|GM|KG|G|L)?(?:\s*[X*]\s*\d+(?:\.\d+)?\s*(?:ML|GM|KG|G|L)?)+/,
+    ))
+  ) {
+    const parts = [...m[0].matchAll(/(\d+(?:\.\d+)?)\s*(ML|GM|KG|G|L)?/g)].map(
+      (x) => ({ v: +x[1], dec: x[1].includes('.'), u: x[2] }),
+    );
+    const idx = (pred: (p: { v: number; dec: boolean; u?: string }) => boolean) =>
+      parts.map((p, i) => (pred(p) ? i : -1)).filter((i) => i >= 0);
+    let si = -1;
+    let g = idx((p) => !!p.u);
+    if (g.length === 1) si = g[0];
+    else if (!g.length) {
+      g = idx((p) => p.dec);
+      if (g.length === 1) si = g[0];
+      else {
+        g = idx((p) => p.v >= 100);
+        if (g.length === 1) si = g[0];
+      }
+    }
+    if (si >= 0) {
+      const prod = parts.filter((_, i) => i !== si).reduce((a, p) => a * p.v, 1);
+      if (prod >= 1 && prod <= 1000 && Number.isFinite(prod)) {
+        return [{ n: Math.round(prod), why: m[0].trim(), strong: true }];
+      }
+    } else if (parts.length >= 3 && !parts.some((p) => p.u || p.dec)) {
+      const prod = parts.reduce((a, p) => a * p.v, 1);
+      if (prod >= 1 && prod <= 1000) return [{ n: prod, why: m[0].trim(), strong: false }];
+    }
+  }
+  if (
+    (m = s.match(
+      /\b(?:(?:CTN|CARTON|CASE)\s*(?:OF\s*)?|(?:BOX|PACK|PKT|PKTS)\s*OF\s*)(\d+)\b(?!\s*(?:ML|GM|KG|G|L)\b)/,
+    ))
+  ) {
+    add(+m[1], m[0], true);
+  }
+  if ((m = s.match(/\b(\d+)\s*(?:DOZEN|DOZ|DZ)\b/))) add(+m[1] * 12, m[0], true);
+  else if (/\bDOZEN\b/.test(s)) add(12, 'DOZEN', true);
+  if ((m = s.match(/\b(\d+)\s*['â€™`]?\s*S\b/))) add(+m[1], m[0], true);
+  if (
+    (m = s.match(
+      /\b(\d+)\s*(?:PCS|PC|PKTS?|PACKS?|BTLS?|CANS?|BOTTLES?|SACHETS?|STICKS?|ROLLS?|SLICES?|BARS?|UNITS?|PAX)\b/,
+    ))
+  ) {
+    add(+m[1], m[0], true);
+  }
+  if ((m = s.match(/\b(\d+)\s*[X*]\s*\d+(?:\.\d+)?\s*(?:ML|GM|KG|G|L)\b/))) {
+    add(+m[1], m[0], true);
+  }
+  if (
+    (m = s.match(
+      /\b\d+(?:\.\d+)?\s*(?:ML|GM|KG|G|L)\s*[X*]\s*(\d+)\b(?!\s*(?:ML|GM|KG|G|L)\b)(?!\.\d)/,
+    ))
+  ) {
+    add(+m[1], m[0], true);
+  }
+  if (!out.length && (m = s.match(/\b(\d+)\s*[X*]\s*(\d+)\b(?!\s*(?:ML|GM|KG|G|L)\b)/))) {
+    const a = +m[1];
+    const b = +m[2];
+    if (b === 1) add(a, m[0], false);
+    else if (a === 1) add(b, m[0], false);
+    else {
+      add(a * b, m[0], false);
+      add(a, m[0], false);
+      add(b, m[0], false);
+    }
+  }
+  return out;
+}
+
+export function guessPack(name: string): number | null {
+  const c = packCandidates(name);
+  return c.length ? c[0].n : null;
+}
+
+export const toNum = (v: unknown): number | null => {
+  if (v == null || v === '') return null;
+  const n = parseFloat(String(v).replace(/[^\d.\-]/g, ''));
+  return Number.isFinite(n) ? n : null;
+};
+
+export const toStr = (v: unknown): string => (v == null ? '' : String(v).trim());
+
+export function guessSizeWeight(name: string, desc = ''): string {
+  const parsed = extractSizeWeight(name, desc);
+  return parsed.sizeKey !== 'STANDARD' ? parsed.sizeLabel : '';
+}
+
+export const newReceiptItem = (): ReceiptItem => ({
+  code: '',
+  name: '',
+  qty: null,
+  unit: null,
+  amount: null,
+  pack: null,
+  packAuto: false,
+  size: '',
+  sizeAuto: false,
+  desc: '',
+  brand: '',
+  brandAuto: false,
+});
+
+export function blankReceipt(id: number, name: string): ReceiptRecord {
+  return {
+    id,
+    name,
+    sig: '',
+    status: 'done',
+    error: '',
+    thumb: '',
+    full: '',
+    blobs: [],
+    d: {
+      supplier: '',
+      regNo: '',
+      branch: '',
+      receiptNo: '',
+      date: '',
+      time: '',
+      payment: '',
+      totalQty: null,
+      subtotal: null,
+      discount: null,
+      tax: null,
+      rounding: null,
+      total: null,
+      cash: null,
+      change: null,
+      notes: '',
+    },
+    items: [newReceiptItem()],
+  };
+}
+
+export function normalizeAiReceipt(
+  raw: any,
+  brands: BrandRule[],
+  memory: Record<string, MemoryItem>,
+  products: CatalogProduct[] = [],
+): { d: ReceiptHeader; items: ReceiptItem[] } {
+  const rawDate = toStr(raw.date);
+  const d: ReceiptHeader = {
+    supplier: toStr(raw.supplier),
+    regNo: toStr(raw.reg_no),
+    branch: toStr(raw.branch),
+    receiptNo: toStr(raw.receipt_no),
+    date: /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : '',
+    time: toStr(raw.time),
+    payment: toStr(raw.payment_method),
+    totalQty: toNum(raw.total_qty),
+    subtotal: toNum(raw.subtotal),
+    discount: toNum(raw.discount),
+    tax: toNum(raw.tax),
+    rounding: toNum(raw.rounding),
+    total: toNum(raw.total),
+    cash: toNum(raw.cash_paid),
+    change: toNum(raw.change),
+    notes: toStr(raw.notes),
+  };
+  const items: ReceiptItem[] = (Array.isArray(raw.items) ? raw.items : []).map((i: any) => {
+    const nm = toStr(i.name);
+    const cd = toStr(i.code);
+    const pk = guessPack(nm);
+    const br = guessBrand(nm, brands) || toStr(i.brand);
+    const rawSize = toStr(i.size);
+    const parsedAiSize = rawSize ? extractSizeWeight(rawSize) : null;
+    const sz =
+      rawSize && parsedAiSize
+        ? parsedAiSize.sizeKey !== 'STANDARD'
+          ? parsedAiSize.sizeLabel
+          : rawSize
+        : guessSizeWeight(nm);
+    const base: ReceiptItem = {
+      code: cd,
+      name: nm,
+      qty: toNum(i.qty),
+      unit: toNum(i.unit_price),
+      amount: toNum(i.amount),
+      pack: pk,
+      packAuto: pk != null,
+      size: sz,
+      sizeAuto: Boolean(sz),
+      desc: '',
+      brand: br,
+      brandAuto: !!br,
+    };
+    const afterMem = applyMem(base, memory);
+    const matchedCat = products.length
+      ? matchCatalogProductForReceiptItem(afterMem, products)
+      : null;
+    if (!matchedCat) return afterMem;
+
+    return {
+      ...afterMem,
+      catalogProductId: matchedCat.id,
+      code: afterMem.code || matchedCat.barcode || '',
+      brand: afterMem.brand || matchedCat.brand || '',
+      brandAuto: !afterMem.brand && Boolean(matchedCat.brand),
+      size:
+        afterMem.size ||
+        (matchedCat.sizeLabel && matchedCat.sizeLabel !== 'Standard'
+          ? matchedCat.sizeLabel
+          : ''),
+      sizeAuto:
+        !afterMem.size &&
+        Boolean(matchedCat.sizeLabel && matchedCat.sizeLabel !== 'Standard'),
+      pack:
+        afterMem.pack == null && matchedCat.defaultPack != null
+          ? matchedCat.defaultPack
+          : afterMem.pack,
+      packAuto:
+        afterMem.pack == null && matchedCat.defaultPack != null
+          ? true
+          : afterMem.packAuto,
+    };
+  });
+  return { d, items };
+}
+
+export const hasItem = (i: ReceiptItem): boolean =>
+  !!(i.name || i.qty != null || i.unit != null || i.amount != null);
+
+export const packOK = (i: ReceiptItem): boolean => i.pack != null && i.pack > 0;
+
+export const missingPacks = (r: ReceiptRecord): number[] =>
+  r.items
+    .map((i, ix) => (hasItem(i) && !packOK(i) ? ix : -1))
+    .filter((x) => x >= 0);
+
+export const totalUnits = (i: ReceiptItem): number | null =>
+  i.qty != null && packOK(i) && i.pack != null
+    ? Math.round(i.qty * i.pack * 1000) / 1000
+    : null;
+
+export const costPerUnit = (
+  i: ReceiptItem,
+  paidAmountOverride?: number | null,
+): number | null => receiptItemCostPerUnit(i, paidAmountOverride, true);
+
+export const fmtUnits = (u: number | null): string =>
+  u == null ? '' : u.toLocaleString('en-MY', { maximumFractionDigits: 3 });
+
+export const fmtCost = (c: number | null): string =>
+  c == null
+    ? ''
+    : c.toLocaleString('en-MY', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+
+export const breakdownTargetUnits = (i: ReceiptItem): number => {
+  const tu = totalUnits(i);
+  if (tu != null && tu > 0) return tu;
+  return i.qty != null && i.qty > 0 ? Math.round(i.qty * 1000) / 1000 : 0;
+};
+
+export const hasBreakdown = (i: ReceiptItem): boolean =>
+  Array.isArray(i.breakdown) &&
+  i.breakdown.some((b) => b.name.trim() !== '' && Number(b.units) > 0);
+
+export const breakdownAllocatedUnits = (
+  rows?: ReceiptItemBreakdown[],
+): number => {
+  if (!Array.isArray(rows)) return 0;
+  return round2(
+    rows.reduce((sum, b) => sum + (Number.isFinite(b.units) && b.units > 0 ? b.units : 0), 0),
+  );
+};
+
+export function formatBreakdownProductName(b: ReceiptItemBreakdown): string {
+  const name = String(b.name || '').trim();
+  const variant = String(b.variant || '').trim();
+  if (!variant) return name;
+  if (name.toLowerCase().includes(variant.toLowerCase())) return name;
+  return `${name} - ${variant}`;
+}
+
+export function formatBreakdownSummary(i: ReceiptItem): string {
+  if (!hasBreakdown(i)) return '';
+  return (i.breakdown || [])
+    .filter((b) => b.name.trim() && b.units > 0)
+    .map((b) => {
+      const label = formatBreakdownProductName(b);
+      const sz = b.size?.trim() ? ` (${b.size.trim()})` : '';
+      return `${label}${sz} Ã—${b.units}`;
+    })
+    .join('; ');
+}
+
+function splitUnitsEvenly(total: number, count: number): number[] {
+  if (count <= 0) return [];
+  if (total <= 0) return Array(count).fill(0);
+  if (Number.isInteger(total)) {
+    const base = Math.floor(total / count);
+    const rem = total - base * count;
+    return Array.from({ length: count }, (_, i) => base + (i < rem ? 1 : 0));
+  }
+  const each = round2(total / count);
+  const arr = Array(count).fill(each);
+  const diff = round2(total - arr.reduce((a, b) => a + b, 0));
+  arr[0] = round2(arr[0] + diff);
+  return arr;
+}
+
+export function suggestBreakdownRows(
+  itemName: string,
+  targetUnits: number,
+  defaultSize: string,
+): ReceiptItemBreakdown[] {
+  const cleanPart = (raw: string) =>
+    raw
+      .replace(/\([^)]*\)/g, ' ')
+      .replace(/\b\d+(?:\.\d+)?\s*(?:[X*]\s*\d+(?:\.\d+)?)+\s*(?:ML|L|KG|GM|G|OZ)?\b/gi, ' ')
+      .replace(/\b\d+(?:\.\d+)?\s*(?:ML|L|KG|GM|G|OZ)\b/gi, ' ')
+      .replace(/\b\d+\s*['â€™`]?\s*S\b/gi, ' ')
+      .replace(/\b(?:CTN|CARTON|CASE|PEK|PACK|PKT|PKTS|ASSORTED|ASSOTRED|MIX|VARIOUS|NO RETURN)\b/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase()
+      .replace(/\b([a-z0-9])/g, (c) => c.toUpperCase());
+
+  if (itemName.includes('/')) {
+    const rawParts = itemName
+      .split('/')
+      .map((p) => cleanPart(p))
+      .filter(Boolean);
+    if (rawParts.length >= 2) {
+      const counts = splitUnitsEvenly(targetUnits, rawParts.length);
+      return rawParts.map((part, idx) => ({
+        name: part,
+        variant: '',
+        size: defaultSize,
+        units: counts[idx] ?? 0,
+      }));
+    }
+  }
+
+  const baseName = cleanPart(itemName) || itemName.trim();
+  const rowCount = targetUnits >= 2 ? 2 : 1;
+  const counts = splitUnitsEvenly(targetUnits, rowCount);
+  return counts.map((u) => ({
+    name: baseName,
+    variant: '',
+    size: defaultSize,
+    units: u,
+  }));
+}
+
+export const isReceiptEmpty = (r: ReceiptRecord): boolean =>
+  !r.d.supplier &&
+  !r.d.receiptNo &&
+  r.d.total == null &&
+  !r.items.some((i) => i.name || i.amount != null);
+
+const dkey = (s: string): string =>
+  String(s || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '');
+
+export function dupKey(r: ReceiptRecord): string {
+  const d = r.d;
+  if (d.total == null) return '';
+  if (d.receiptNo) return `N|${dkey(d.receiptNo)}|${d.total}|${d.date || ''}`;
+  if (d.supplier && d.date && d.time) {
+    return `T|${dkey(d.supplier)}|${d.date}|${d.time}|${d.total}`;
+  }
+  return '';
+}
+
+export function dupsOf(r: ReceiptRecord, all: ReceiptRecord[]): ReceiptRecord[] {
+  const k = dupKey(r);
+  if (!k) return [];
+  return all.filter(
+    (x) =>
+      x.id !== r.id &&
+      x.status !== 'reading' &&
+      x.status !== 'queued' &&
+      dupKey(x) === k,
+  );
+}
+
+export function runReceiptChecks(
+  r: ReceiptRecord,
+  all: ReceiptRecord[],
+): { list: { ok: boolean; text: string }[]; badLines: Set<number>; ok: boolean } {
+  const d = r.d;
+  const items = r.items.filter(hasItem);
+  const out: { ok: boolean; text: string }[] = [];
+  const badLines = new Set<number>();
+  const sumAmt = round2(items.reduce((a, i) => a + (i.amount || 0), 0));
+  const allAmt = items.length > 0 && items.every((i) => i.amount != null);
+
+  if (!items.length) {
+    out.push({ ok: false, text: 'No item lines were found' });
+  } else if (d.subtotal != null) {
+    out.push({
+      ok: allAmt && near(sumAmt, d.subtotal),
+      text: `Item amounts add up to ${fmtMoney(sumAmt)}; subtotal on receipt is ${fmtMoney(
+        d.subtotal,
+      )}`,
+    });
+  } else {
+    out.push({
+      ok: false,
+      text: `Subtotal is missing, so item amounts (${fmtMoney(sumAmt)}) cannot be compared`,
+    });
+  }
+
+  r.items.forEach((i, ix) => {
+    if (
+      i.qty != null &&
+      i.unit != null &&
+      i.amount != null &&
+      !near(round2(i.qty * i.unit), i.amount)
+    ) {
+      badLines.add(ix);
+    }
+  });
+  out.push({
+    ok: !badLines.size,
+    text: badLines.size
+      ? 'Qty Ã— price does not equal amount on line ' +
+        [...badLines].map((x) => x + 1).join(', ')
+      : 'Every line: qty Ã— price = amount',
+  });
+
+  if (d.total != null) {
+    const base = d.subtotal != null ? d.subtotal : sumAmt;
+    const exp = round2(
+      base - (d.discount || 0) + (d.tax || 0) + (d.rounding || 0),
+    );
+    out.push({
+      ok: near(exp, d.total),
+      text: `Subtotal âˆ’ discount + tax + rounding = ${fmtMoney(
+        exp,
+      )}; total on receipt is ${fmtMoney(d.total)}`,
+    });
+  } else {
+    out.push({ ok: false, text: 'Total is missing' });
+  }
+
+  if (d.cash != null && d.total != null && d.change != null) {
+    const c = round2(d.cash - d.total);
+    out.push({
+      ok: near(c, d.change),
+      text: `Cash paid âˆ’ total = ${fmtMoney(c)}; change on receipt is ${fmtMoney(d.change)}`,
+    });
+  }
+
+  if (d.totalQty != null && items.length && items.every((i) => i.qty != null)) {
+    const q = items.reduce((a, i) => a + (i.qty || 0), 0);
+    out.push({
+      ok: near(q, d.totalQty),
+      text: `Item quantities add up to ${q}; receipt says ${d.totalQty}`,
+    });
+  }
+
+  const miss = [!d.date && 'date', !d.supplier && 'supplier', !d.receiptNo && 'receipt number'].filter(
+    Boolean,
+  ) as string[];
+  if (miss.length) out.push({ ok: false, text: 'Missing: ' + miss.join(', ') });
+
+  const dups = dupsOf(r, all);
+  if (dups.length) {
+    out.push({
+      ok: false,
+      text: `Possible duplicate of ${dups
+        .map((x) => x.name)
+        .join(', ')} (same receipt number and total). Remove one copy if it is the same receipt.`,
+    });
+  }
+
+  return { list: out, badLines, ok: out.every((x) => x.ok) };
+}
+
+// Image / PDF helpers
+export const readAsDataURL = (f: Blob): Promise<string> =>
+  new Promise((res, rej) => {
+    const fr = new FileReader();
+    fr.onload = () => res(String(fr.result));
+    fr.onerror = () => rej(fr.error);
+    fr.readAsDataURL(f);
+  });
+
+export const loadImage = (src: string): Promise<HTMLImageElement> =>
+  new Promise((res, rej) => {
+    const i = new Image();
+    i.onload = () => res(i);
+    i.onerror = () => rej(new Error('image'));
+    i.src = src;
+  });
+
+export function scaledCanvas(
+  src: HTMLImageElement | HTMLCanvasElement,
+  max: number,
+): HTMLCanvasElement {
+  const k = Math.min(1, max / Math.max(src.width, src.height));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(src.width * k));
+  c.height = Math.max(1, Math.round(src.height * k));
+  const ctx = c.getContext('2d');
+  if (ctx) ctx.drawImage(src, 0, 0, c.width, c.height);
+  return c;
+}
+
+export async function prepareCanvas(
+  c: HTMLImageElement | HTMLCanvasElement,
+): Promise<{ blob: Blob; thumb: string; full: string }> {
+  const send = scaledCanvas(c, 1800);
+  const blob = await new Promise<Blob>((res, rej) =>
+    send.toBlob((b) => (b ? res(b) : rej(new Error('blob'))), 'image/jpeg', 0.88),
+  );
+  return {
+    blob,
+    thumb: scaledCanvas(c, 520).toDataURL('image/jpeg', 0.75),
+    full: scaledCanvas(c, 1400).toDataURL('image/jpeg', 0.8),
+  };
+}
+
+export async function prepareImageFile(file: File) {
+  return prepareCanvas(await loadImage(await readAsDataURL(file)));
+}
+
+export async function preparePdfFile(file: File) {
+  const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(await file.arrayBuffer()) })
+    .promise;
+  const out: { blob: Blob; thumb: string; full: string }[] = [];
+  for (let p = 1; p <= pdf.numPages; p++) {
+    const page = await pdf.getPage(p);
+    const vp = page.getViewport({ scale: 2 });
+    const c = document.createElement('canvas');
+    c.width = vp.width;
+    c.height = vp.height;
+    const ctx = c.getContext('2d');
+    if (ctx) await page.render({ canvas: c, canvasContext: ctx, viewport: vp }).promise;
+    out.push(await prepareCanvas(c));
+  }
+  return out;
+}
+
+export async function stitchDisplayUrls(
+  urls: string[],
+): Promise<{ thumb: string; full: string }> {
+  const imgs = await Promise.all(urls.map(loadImage));
+  const w = Math.max(...imgs.map((i) => i.width));
+  const parts = imgs.map((i) => ({ i, h: Math.round((i.height * w) / i.width) }));
+  const h = parts.reduce((a, p) => a + p.h + 8, -8);
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = Math.max(1, h);
+  const g = c.getContext('2d');
+  if (g) {
+    g.fillStyle = '#ffffff';
+    g.fillRect(0, 0, c.width, c.height);
+    let y = 0;
+    parts.forEach((p) => {
+      g.drawImage(p.i, 0, y, w, p.h);
+      y += p.h + 8;
+    });
+  }
+  return {
+    thumb: scaledCanvas(c, 520).toDataURL('image/jpeg', 0.75),
+    full: scaledCanvas(c, 2400).toDataURL('image/jpeg', 0.8),
+  };
+}
+
+// IndexedDB session persistence
+export async function loadSavedReceipts(): Promise<ReceiptRecord[]> {
+  const rows = await idbGetAll<any>(RECEIPTS_DB, RECEIPTS_STORE);
+  rows.sort((a, b) => a.id - b.id);
+  return rows.map((x) => {
+    const live = x.status === 'reading' || x.status === 'queued';
+    return {
+      id: x.id,
+      name: x.name || 'Receipt',
+      sig: x.sig || '',
+      status: live ? 'error' : x.status || 'done',
+      error: live ? 'Reading was interrupted. Press Read to try again.' : x.error || '',
+      thumb: x.thumb || '',
+      full: x.full || '',
+      blobs: x.blobs || (x.blob ? [x.blob] : []),
+      d: x.d,
+      items: x.items && x.items.length ? x.items : [newReceiptItem()],
+    } as ReceiptRecord;
+  });
+}
+
+export async function persistReceipts(list: ReceiptRecord[]): Promise<void> {
+  const packed = list.map((r) => {
+    const live = r.status === 'reading' || r.status === 'queued';
+    return {
+      id: r.id,
+      name: r.name,
+      sig: r.sig || '',
+      status: live ? 'error' : r.status,
+      error: live ? 'Reading was interrupted. Press Read to try again.' : r.error,
+      thumb: r.thumb,
+      full: r.full,
+      blobs: r.blobs,
+      d: r.d,
+      items: r.items,
+    };
+  });
+  await idbReplaceAll(RECEIPTS_DB, RECEIPTS_STORE, packed);
+}
+
+// Excel / CSV export
+const toDateCell = (s: string): Date | '' => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s || '');
+  return m ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])) : '';
+};
+
+const sumCol = (rows: SheetCell[][], col: number): number =>
+  round2(
+    rows.reduce((a, r) => a + (typeof r[col] === 'number' ? (r[col] as number) : 0), 0),
+  );
+
+export function sortedUsableReceipts(all: ReceiptRecord[]): ReceiptRecord[] {
+  return all
+    .filter(
+      (r) => r.status !== 'reading' && r.status !== 'queued' && !isReceiptEmpty(r),
+    )
+    .slice()
+    .sort(
+      (a, b) =>
+        (a.d.date || '9').localeCompare(b.d.date || '9') ||
+        (a.d.time || '').localeCompare(b.d.time || ''),
+    );
+}
+
+export async function exportReceiptsFile(
+  list: ReceiptRecord[],
+  allReceipts: ReceiptRecord[],
+  kind: 'xlsx' | 'csv',
+  companyName: string,
+  reportTitle: string,
+  products: CatalogProduct[] = [],
+): Promise<string> {
+  const ds = list.map((r) => r.d.date).filter(Boolean).sort();
+  let stamp = 'receipts';
+  if (ds.length) {
+    const d = toDateCell(ds[ds.length - 1]);
+    if (d instanceof Date) {
+      const m = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][
+        d.getUTCMonth()
+      ];
+      stamp = `${m}-${d.getUTCFullYear()}`;
+    }
+  }
+
+  const prodById = new Map(products.map((p) => [p.id, p]));
+
+  const headItems: SheetCell[] = [
+    'No',
+    'Date',
+    'Supplier',
+    'Receipt / Invoice No',
+    'Item Code',
+    'Item',
+    'Size / Weight',
+    'Brand',
+    'Description',
+    'Qty (packs)',
+    'Price per Pack (RM)',
+    'Units per Pack',
+    'Total Units',
+    'Cost per Unit (RM)',
+    'Amount (RM)',
+    'Line Check',
+    'Source File',
+    'Breakdown',
+    'Catalog Product',
+  ];
+  const src: { r: ReceiptRecord; i: ReceiptItem; paidAmt: number | null }[] = [];
+  list.forEach((r) => {
+    const paidAmts = computeReceiptPaidLineAmounts(r);
+    r.items.forEach((i, ix) => {
+      if (!hasItem(i)) return;
+      src.push({ r, i, paidAmt: paidAmts[ix] ?? null });
+    });
+  });
+  const itemRows: SheetCell[][] = src.map(({ r, i, paidAmt }, ix) => {
+    const x = ix + 2;
+    const cost = costPerUnit(i, paidAmt);
+    const tu = totalUnits(i);
+    const resolvedSize = i.size !== undefined ? i.size : guessSizeWeight(i.name, i.desc);
+    const catProd = i.catalogProductId ? prodById.get(i.catalogProductId) : undefined;
+    return [
+      ix + 1,
+      toDateCell(r.d.date),
+      r.d.supplier,
+      r.d.receiptNo,
+      i.code,
+      i.name,
+      resolvedSize || '',
+      i.brand || '',
+      i.desc || '',
+      i.qty == null ? '' : i.qty,
+      i.unit == null ? '' : i.unit,
+      packOK(i) && i.pack != null ? i.pack : '',
+      {
+        f: `IF(AND(ISNUMBER(J${x}),ISNUMBER(L${x}),L${x}>0),J${x}*L${x},"")`,
+        v: tu == null ? '' : tu,
+      },
+      {
+        f: `IF(AND(ISNUMBER(O${x}),ISNUMBER(M${x})),IF(M${x}>0,ROUND(O${x}/M${x},4),""),"")`,
+        v: cost == null ? '' : cost,
+      },
+      i.amount == null ? '' : i.amount,
+      i.qty != null && i.unit != null && i.amount != null
+        ? near(round2(i.qty * i.unit), i.amount)
+          ? 'OK'
+          : 'Qty Ã— price â‰  amount'
+        : 'Incomplete',
+      r.name,
+      formatBreakdownSummary(i),
+      catProd ? formatCatalogProductLabel(catProd) : '',
+    ];
+  });
+  const nItems = itemRows.length + 1;
+  const totalItems: SheetCell[] = [
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    'Total',
+    { f: `SUM(J2:J${nItems})`, v: sumCol(itemRows, 9) },
+    '',
+    '',
+    { f: `SUM(M2:M${nItems})`, v: sumCol(itemRows, 12) },
+    '',
+    { f: `SUM(O2:O${nItems})`, v: sumCol(itemRows, 14) },
+  ];
+
+  if (kind === 'csv') {
+    const fn = `Supplier-Receipt-Items_${stamp}.csv`;
+    triggerDownload(fn, buildCsv([headItems, ...itemRows, totalItems]));
+    return fn;
+  }
+
+  const headReceipts: SheetCell[] = [
+    'No',
+    'Date',
+    'Time',
+    'Supplier',
+    'Company Reg No',
+    'Branch / Address',
+    'Receipt / Invoice No',
+    'Payment',
+    'Total Qty',
+    'Subtotal (RM)',
+    'Discount (RM)',
+    'Tax (RM)',
+    'Rounding (RM)',
+    'Total (RM)',
+    'Cash Paid (RM)',
+    'Change (RM)',
+    'Check',
+    'Notes',
+    'Source File',
+  ];
+  const rRows: SheetCell[][] = list.map((r, i) => {
+    const d = r.d;
+    const c = runReceiptChecks(r, allReceipts);
+    return [
+      i + 1,
+      toDateCell(d.date),
+      d.time,
+      d.supplier,
+      d.regNo,
+      d.branch,
+      d.receiptNo,
+      d.payment,
+      d.totalQty == null ? '' : d.totalQty,
+      d.subtotal == null ? '' : d.subtotal,
+      d.discount == null ? '' : d.discount,
+      d.tax == null ? '' : d.tax,
+      d.rounding == null ? '' : d.rounding,
+      d.total == null ? '' : d.total,
+      d.cash == null ? '' : d.cash,
+      d.change == null ? '' : d.change,
+      c.ok
+        ? 'OK'
+        : 'Review: ' +
+          c.list
+            .filter((x) => !x.ok)
+            .map((x) => x.text)
+            .join('; '),
+      d.notes,
+      r.name,
+    ];
+  });
+  const nRec = rRows.length + 1;
+  const totalRec: SheetCell[] = [
+    '',
+    '',
+    '',
+    'Total',
+    '',
+    '',
+    '',
+    '',
+    { f: `SUM(I2:I${nRec})`, v: sumCol(rRows, 8) },
+    { f: `SUM(J2:J${nRec})`, v: sumCol(rRows, 9) },
+    '',
+    '',
+    '',
+    { f: `SUM(N2:N${nRec})`, v: sumCol(rRows, 13) },
+  ];
+
+  const sumRows: SheetCell[][] = [
+    [companyName || 'Company name', ''],
+    [reportTitle || '', ''],
+    ['Report generated', longDateTime(new Date())],
+    ['Receipts', list.length],
+    [
+      'Receipts that passed all checks',
+      list.filter((r) => runReceiptChecks(r, allReceipts).ok).length,
+    ],
+    [
+      'Receipts marked for review',
+      list.filter((r) => !runReceiptChecks(r, allReceipts).ok).length,
+    ],
+    ['Note', 'Read from receipt pictures, then checked and verified by user.'],
+    ['Checked by', ''],
+    ['', ''],
+    ['Supplier', 'Receipts', 'Total (RM)'],
+  ];
+  const by = new Map<string, { n: number; t: number }>();
+  list.forEach((r) => {
+    const k = r.d.supplier || '(no supplier)';
+    const o = by.get(k) || { n: 0, t: 0 };
+    o.n++;
+    o.t += r.d.total || 0;
+    by.set(k, o);
+  });
+  const start = sumRows.length + 1;
+  let sn = 0;
+  let st = 0;
+  [...by.entries()].forEach(([k, o]) => {
+    sumRows.push([k, o.n, round2(o.t)]);
+    sn += o.n;
+    st += o.t;
+  });
+  sumRows.push([
+    'Total',
+    { f: `SUM(B${start}:B${sumRows.length})`, v: sn },
+    { f: `SUM(C${start}:C${sumRows.length})`, v: round2(st) },
+  ]);
+
+  const breakdownRows: SheetCell[][] = [];
+  src.forEach(({ r, i, paidAmt }) => {
+    if (!hasBreakdown(i)) return;
+    const targetU = breakdownTargetUnits(i);
+    const lineAmt = paidAmt != null ? round2(paidAmt) : null;
+    const cpu = receiptItemCostPerUnit(i, paidAmt, false);
+    (i.breakdown || [])
+      .filter((b) => b.name.trim() && b.units > 0)
+      .forEach((b) => {
+        const amtShare =
+          lineAmt != null && targetU > 0
+            ? round2((lineAmt * b.units) / targetU)
+            : cpu != null
+              ? round2(cpu * b.units)
+              : '';
+        breakdownRows.push([
+          toDateCell(r.d.date),
+          r.d.supplier,
+          r.d.receiptNo,
+          i.name,
+          b.name.trim(),
+          (b.variant || '').trim(),
+          (b.size || '').trim(),
+          b.units,
+          cpu ?? '',
+          amtShare,
+        ]);
+      });
+  });
+
+  const specs: ExcelSheetSpec[] = [
+    {
+      name: 'Receipts',
+      rows: [headReceipts, ...rRows, totalRec],
+      widths: [5, 12, 8, 26, 22, 36, 22, 10, 9, 13, 13, 10, 13, 13, 14, 12, 40, 24, 30],
+      fmts: {
+        1: 'dd/mm/yyyy',
+        9: '#,##0.00',
+        10: '#,##0.00',
+        11: '#,##0.00',
+        12: '#,##0.00',
+        13: '#,##0.00',
+        14: '#,##0.00',
+        15: '#,##0.00',
+      },
+      freeze: 1,
+      filter: nRec,
+      totalRow: true,
+    },
+    {
+      name: 'Items',
+      rows: [headItems, ...itemRows, totalItems],
+      widths: [5, 12, 26, 22, 16, 42, 14, 18, 40, 11, 17, 13, 12, 17, 13, 20, 30, 42],
+      fmts: {
+        1: 'dd/mm/yyyy',
+        10: '#,##0.00',
+        12: '#,##0.###',
+        13: '#,##0.00##',
+        14: '#,##0.00',
+      },
+      wrap: [5, 8, 17],
+      freeze: 1,
+      filter: nItems,
+      totalRow: true,
+    },
+    ...(breakdownRows.length > 0
+      ? [
+          {
+            name: 'Item Breakdown',
+            rows: [
+              [
+                'Date',
+                'Supplier',
+                'Receipt No',
+                'Receipt Item',
+                'Product Name',
+                'Color / Flavour',
+                'Size / Weight',
+                'Units',
+                'Unit Cost (RM)',
+                'Amount (RM)',
+              ] as SheetCell[],
+              ...breakdownRows,
+            ],
+            widths: [12, 24, 18, 34, 28, 18, 14, 10, 15, 14],
+            fmts: { 0: 'dd/mm/yyyy', 8: '#,##0.00##', 9: '#,##0.00' },
+            freeze: 1,
+          } as ExcelSheetSpec,
+        ]
+      : []),
+    {
+      name: 'Summary',
+      rows: sumRows,
+      widths: [40, 40, 16],
+      fmts: { 2: '#,##0.00' },
+      fmtFrom: 10,
+      merges: [
+        [0, 0, 0, 1],
+        [1, 0, 1, 1],
+      ],
+      title: [0],
+      head: [9],
+      boldCol0: true,
+      totalRow: true,
+    },
+  ];
+
+  const fn = `Supplier-Receipts_${stamp}.xlsx`;
+  triggerDownload(fn, await buildXlsx(specs));
+  return fn;
+}
+
+===== FILE: src/services/remarksDefaults.ts =====
+import type { WorkspaceRemarkItem } from '../types/app.ts';
+
+export const ASSESSMENT_STRENGTHS: Array<{ title: string; detail: string }> = [
+  {
+    title: 'Complete monthly workflow in one place',
+    detail:
+      'Covers supplier receipts, product catalog, bank statements, vending sales, pooled stock, payment matching, and monthly P&L reports inside one workspace.',
+  },
+  {
+    title: 'Deterministic math & balance checks',
+    detail:
+      'Receipt totals, bank running balances, and printed statement footer totals are recomputed directly in code rather than left to AI output.',
+  },
+  {
+    title: 'Manual correction controls',
+    detail:
+      'Quantities, pack multipliers, mixed-pack breakdowns, SKU mappings, physical stock counts, and category overrides can be edited by hand across pages.',
+  },
+  {
+    title: 'Role governance & audit trail',
+    detail:
+      'Includes RBAC/RACI role permissions, an immutable audit log, and Firestore security rules validating schema shape and actor identity.',
+  },
+  {
+    title: 'Mature pack-size & bank parsing',
+    detail:
+      'Extraction rules for carton/pack sizing and Bank Rakyat / Maybank PDF statement parsing handle real-world variations reliably.',
+  },
+];
+
+export const ASSESSMENT_POSTURE = {
+  suitingTitle: 'Who it suits right now',
+  suitingBody:
+    'Best suited for a single operator running monthly paperwork once or twice a month, entering supplier purchases on Receipts and cross-checking vending totals against the Nuboxtech report by eye. Wait to use it with multiple concurrent staff or as the sole accounting master record until the high-priority save, limit, and security items below are completed.',
+  roadmapSummary:
+    'Recommended order to become dependable: fix per-record saving & live listeners so concurrent users cannot erase each otherâ€™s work, add Nuboxtech printed-total checks and clearer purchase import errors, require sign-in on AI routes and remove public sample files, and add unit tests for the financial parsers and math.',
+};
+
+export const DEFAULT_WORKSPACE_REMARKS: WorkspaceRemarkItem[] = [
+  {
+    id: 'rem_overwrite_saves',
+    title: 'Saving can wipe out other peopleâ€™s work',
+    category: 'Data Safety',
+    severity: 'High',
+    status: 'Open',
+    detail:
+      'Each save currently syncs the whole stored list with whatever one browser holds in memory and deletes missing receipts or statements, with no live listener for changes from other users or stale tabs.',
+    note: 'Priority 1: switch receipts and statements to per-record saves/deletes, split vending sales out of a single document, and attach live sync listeners.',
+    source: 'assessment',
+    authorEmail: 'system-assessment',
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  },
+  {
+    id: 'rem_silent_caps',
+    title: 'Silent limits on sales (10,000 rows) and receipts (1,000)',
+    category: 'Limits',
+    severity: 'High',
+    status: 'Open',
+    detail:
+      'Vending sales slice at 10,000 rows (inside a single Firestore document with a 1 MB ceiling) and receipt queries cap at 1,000 rows without warning the user when records exceed the cap.',
+    note: 'Priority 1: surface clear capacity warnings and paginate or split large collections instead of silently dropping overflow rows.',
+    source: 'assessment',
+    authorEmail: 'system-assessment',
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  },
+  {
+    id: 'rem_security_ai_public',
+    title: 'AI proxy sign-in check & public sample assets',
+    category: 'Security',
+    severity: 'High',
+    status: 'Open',
+    detail:
+      'Server-side AI endpoints (/api/gemini/*) do not yet verify a Firebase ID token, and uploaded sample CSV/receipt files in the public assets folder are accessible without signing in.',
+    note: 'Priority 2: verify Firebase Auth Bearer tokens on AI routes and move sensitive sample files out of the public static directory.',
+    source: 'assessment',
+    authorEmail: 'system-assessment',
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  },
+  {
+    id: 'rem_automated_tests',
+    title: 'Automated tests cover rules only, not financial math or parsers',
+    category: 'Testing',
+    severity: 'Medium',
+    status: 'Open',
+    detail:
+      'Only Firestore security rules have test coverage today. Pack-size math, receipt checks, bank statement parsers, stock formulas, and payment matching lack unit tests to catch regressions.',
+    note: 'Add automated tests for receiptLogic, bankLogic, vendingLogic, stockCore, and matchLogic.',
+    source: 'assessment',
+    authorEmail: 'system-assessment',
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  },
+  {
+    id: 'rem_vending_verification',
+    title: 'Vending totals cross-check, purchase import, and match warnings',
+    category: 'Verification',
+    severity: 'Medium',
+    status: 'Open',
+    detail:
+      'Nuboxtech CSV parsing stops before printed summary/total rows instead of comparing parsed totals against printed report totals; purchase file imports give minimal feedback, and fuzzy SKU matches pass without a warning.',
+    note: 'Add printed-total reconciliation banners on Vending CSV import, validate purchase-sheet columns explicitly, and highlight auto-matched products for review.',
+    source: 'assessment',
+    authorEmail: 'system-assessment',
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  },
+  {
+    id: 'rem_docs_outdated',
+    title: 'Documentation out of date on database and QR matching',
+    category: 'Documentation',
+    severity: 'Low',
+    status: 'Open',
+    detail:
+      'DOCUMENTATION.md still references PostgreSQL (Cloud SQL) and removed REST routes instead of Firebase Firestore, and describes QR settlement matching in Payment Matching even though matching only covers supplier receipts against bank debits.',
+    note: 'Update DOCUMENTATION.md to describe Firebase Firestore collections and current debit-only payment matching accurately.',
+    source: 'assessment',
+    authorEmail: 'system-assessment',
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  },
+];
+

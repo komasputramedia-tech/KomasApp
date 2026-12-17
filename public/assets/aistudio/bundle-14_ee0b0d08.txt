@@ -1,0 +1,4732 @@
+﻿
+===== FILE: src/services/reportKpiLogic.ts =====
+import type {
+  CatalogProduct,
+  ProductCategoryGroup,
+  ProductSubCategory,
+  PurchaseLine,
+  ReceiptRecord,
+  ReportCategorySelection,
+  ReportMonthlyExpense,
+  ReportVendingPrefs,
+  VendingSaleRow,
+  VendingStockEdit,
+} from '../types/app';
+import {
+  buildCatalogIndex,
+  computeStockReconciliation,
+  formatCatalogProductLabel,
+  matchCatalogProductForVendingName,
+  normCatalogText,
+  type StockSkuRow,
+} from './stockLogic';
+import { round2 } from './storage';
+import { isFailedSale, normKey } from './vendingLogic';
+
+export const REPORT_CATEGORY_GROUPS: ProductCategoryGroup[] = [
+  'Drink',
+  'Food & Snacks',
+  'Other',
+];
+
+export const DRINK_SUBCATEGORIES: ProductSubCategory[] = [
+  'Carbonated Soft Drinks',
+  'Isotonic & Energy',
+  'Dairy & Chocolate Milk',
+  'Coffee & Tea',
+  'Asian / Herbal & Soy',
+  'Water & Juices',
+];
+
+export const FOOD_SUBCATEGORIES: ProductSubCategory[] = [
+  'Snacks & Chips (Jajan)',
+  'Chocolate & Candy Bars',
+  'Biscuits & Wafers',
+  'Bakery & Bread',
+  'Instant & Cup Meals',
+];
+
+export const ALL_SUBCATEGORIES_BY_GROUP: Record<ProductCategoryGroup, ProductSubCategory[]> = {
+  Drink: DRINK_SUBCATEGORIES,
+  'Food & Snacks': FOOD_SUBCATEGORIES,
+  Other: ['Uncategorized'],
+};
+
+export function groupForSubCategory(subCategory: ProductSubCategory): ProductCategoryGroup {
+  if (DRINK_SUBCATEGORIES.includes(subCategory)) return 'Drink';
+  if (FOOD_SUBCATEGORIES.includes(subCategory)) return 'Food & Snacks';
+  return 'Other';
+}
+
+interface BuiltinCategoryRule {
+  group: ProductCategoryGroup;
+  subCategory: ProductSubCategory;
+  keywords: string[];
+}
+
+// Ordered from most-specific to broadest so local vending products resolve cleanly
+const BUILTIN_CATEGORY_RULES: BuiltinCategoryRule[] = [
+  {
+    group: 'Drink',
+    subCategory: 'Isotonic & Energy',
+    keywords: [
+      '100PLUS',
+      '100 PLUS',
+      'REVIVE',
+      'GATORADE',
+      'POCARI',
+      'ISOTONIC',
+      'RED BULL',
+      'REDBULL',
+      'MONSTER ENERGY',
+      'EXTRA JOSS',
+      'LIVITA',
+      'M150',
+      'M-150',
+      'STING',
+      'PRIME HYDRATION',
+      'ENERGY DRINK',
+    ],
+  },
+  {
+    group: 'Drink',
+    subCategory: 'Coffee & Tea',
+    keywords: [
+      'NESCAFE',
+      'WONDA',
+      'ALICAFE',
+      'ALI CAFE',
+      'OLDTOWN',
+      'OLD TOWN',
+      'KOPI',
+      'COFFEE',
+      'ESPRESSO',
+      'LATTE',
+      'CAPPUCCINO',
+      'MOCHA',
+      'AMERICANO',
+      'MACCHIATO',
+      'POKKA',
+      'HEAVEN AND EARTH',
+      'HEAVEN & EARTH',
+      'FUZE TEA',
+      'ICE LEMON TEA',
+      'LEMON TEA',
+      'GREEN TEA',
+      'OOLONG',
+      'OCHA',
+      'BOH',
+      'LIPTON',
+      'TEH TARIK',
+      'MILK TEA',
+      'TEH BUNGA',
+      'BLACK TEA',
+      'PASSION TEA',
+      'PEACH TEA',
+      'MATCHA',
+      'CHAI',
+      'TEA',
+    ],
+  },
+  {
+    group: 'Drink',
+    subCategory: 'Dairy & Chocolate Milk',
+    keywords: [
+      'MILO',
+      'DUTCH LADY',
+      'FARMHOUSE',
+      'FARM FRESH',
+      'GOODDAY',
+      'MARIGOLD',
+      'MAGNOLIA',
+      'VICO',
+      'OVALTINE',
+      'HORLICKS',
+      'YAKULT',
+      'VITAGEN',
+      'CALPIS',
+      'NUTRIGEN',
+      'CHOCOLATE MILK',
+      'CHOC MILK',
+      'STRAWBERRY MILK',
+      'BANANA MILK',
+      'KURMA MILK',
+      'FRESH MILK',
+      'FULL CREAM',
+      'LOW FAT MILK',
+      'UHT MILK',
+      'YOGURT',
+      'SUSU',
+      'MILK',
+      'HL ',
+    ],
+  },
+  {
+    group: 'Drink',
+    subCategory: 'Asian / Herbal & Soy',
+    keywords: [
+      'YEOS',
+      'YEO S',
+      "YEO'S",
+      'DRINHO',
+      'HOMESOY',
+      'VSOY',
+      'V-SOY',
+      'SOYA',
+      'SOYBEAN',
+      'SOY MILK',
+      'SOY ',
+      'CHRYSANTHEMUM',
+      'WINTERMELON',
+      'WINTER MELON',
+      'KUNDUR',
+      'SUGARCANE',
+      'SUGAR CANE',
+      'TEBU',
+      'CINCAU',
+      'GRASS JELLY',
+      'LYCHEE',
+      'LAICI',
+      'LONGAN',
+      'BARLEY',
+      'LO HAN GUO',
+      'HERBAL',
+      'BANDUNG',
+      'SIRAP',
+      'ASAM BOI',
+      'CALAMANSI',
+      'KASTURI',
+      'BIRD NEST',
+      'BIRDS NEST',
+      'CHENG TNG',
+      'KACANG',
+    ],
+  },
+  {
+    group: 'Drink',
+    subCategory: 'Carbonated Soft Drinks',
+    keywords: [
+      'COCA COLA',
+      'COCA-COLA',
+      'COKE',
+      'PEPSI',
+      'SPRITE',
+      '7UP',
+      '7 UP',
+      'SEVEN UP',
+      'MIRINDA',
+      'FANTA',
+      'F&N',
+      'KICKAPOO',
+      'MOUNTAIN DEW',
+      'MTN DEW',
+      'A&W',
+      'SARSI',
+      'ROOT BEER',
+      'CREAM SODA',
+      'ICE CREAM SODA',
+      'SCHWEPPES',
+      'SHANDY',
+      'DR PEPPER',
+      'MUG',
+      'SODA',
+      'CARBONATED',
+      'COLA',
+      'ZAPPEL',
+      'OREN',
+    ],
+  },
+  {
+    group: 'Drink',
+    subCategory: 'Water & Juices',
+    keywords: [
+      'SPRITZER',
+      'DESA',
+      'CACTUS',
+      'BLEU',
+      'SEAMASTER',
+      'SEA MASTER',
+      'EVAN',
+      'EVIAN',
+      'MINERAL',
+      'DRINKING WATER',
+      'PURE WATER',
+      'AIR MINERAL',
+      'WATER',
+      'MINUTE MAID',
+      'TROPICANA',
+      'TWISTER',
+      'RIBENA',
+      'SUNQUICK',
+      'PEEL FRESH',
+      'JUICE',
+      'JUS',
+      'COCONUT',
+      'KELAPA',
+      'ALOE VERA',
+      'GUAVA',
+      'APPLE',
+      'ORANGE',
+      'MANGO',
+      'BLACKCURRANT',
+      'VITAMIN WATER',
+    ],
+  },
+  {
+    group: 'Food & Snacks',
+    subCategory: 'Bakery & Bread',
+    keywords: [
+      'GARDENIA',
+      'MASSIMO',
+      'MIGHTY WHITE',
+      'TWIGGIES',
+      'DELICIA',
+      'SQUIGGLES',
+      'CROISSANT',
+      'KROISAN',
+      'ROTI',
+      'BUN',
+      'BREAD',
+      'WAFFLE',
+      'MUFFIN',
+      'DONUT',
+      'DOUGHNUT',
+      'PASTRY',
+      'SANDWICH',
+      'SWISS ROLL',
+      'LONDON ROLL',
+      'LAYER CAKE',
+      'CAKE',
+      'KEK',
+      'TOAST',
+      'PUFF',
+      'PIE',
+      'BUTTERSCOTCH',
+    ],
+  },
+  {
+    group: 'Food & Snacks',
+    subCategory: 'Instant & Cup Meals',
+    keywords: [
+      'MAMEE CHEF',
+      'MAGGI',
+      'CUP NOODLE',
+      'CUP NOODLES',
+      'NISSIN',
+      'SAMYANG',
+      'INDOMIE',
+      'CINTAN',
+      'MEE SEGERA',
+      'INSTANT NOODLE',
+      'HOT CUP',
+      'NOODLE',
+      'RAMEN',
+      'MI GORENG',
+      'TOMYAM',
+      'LAKSA',
+      'PORRIDGE',
+      'BUBUR',
+      'KNORR',
+      'ONIGIRI',
+      'BENTO',
+      'PAU',
+      'DIM SUM',
+    ],
+  },
+  {
+    group: 'Food & Snacks',
+    subCategory: 'Biscuits & Wafers',
+    keywords: [
+      'OREO',
+      'LEXUS',
+      'MUNCHY',
+      'HUP SENG',
+      'JACOB',
+      'JULIE',
+      'CHIPS MORE',
+      'CHIPSMORE',
+      'OAT KRUNCH',
+      'TIGER BISCUIT',
+      'BISCUIT',
+      'BISKUT',
+      'LOACKER',
+      'NABATI',
+      'RICHEESE',
+      'TANGO',
+      'APOLLO',
+      'WAFER',
+      'CRACKER',
+      'CREAM CRACKER',
+      'POCKY',
+      'YAN YAN',
+      'PRETZ',
+      'HELLO PANDA',
+      'KOALA',
+      'COOKIE',
+      'COOKIES',
+      'MARIE',
+      'TART',
+    ],
+  },
+  {
+    group: 'Food & Snacks',
+    subCategory: 'Chocolate & Candy Bars',
+    keywords: [
+      'KITKAT',
+      'KIT KAT',
+      'SNICKERS',
+      'CADBURY',
+      'DAIRY MILK',
+      'MARS',
+      'TWIX',
+      'BOUNTY',
+      'MILKY WAY',
+      'TOBLERONE',
+      'FERRERO',
+      'ROCHER',
+      'KINDER',
+      'BUENO',
+      'M&M',
+      'MNM',
+      'CLOUD 9',
+      'CLOUD9',
+      'CRISPY',
+      'NIPS',
+      'VOCHELLE',
+      'BERYL',
+      'ZIP',
+      'MENTOS',
+      'SKITTLES',
+      'HARIBO',
+      'SUGUS',
+      'CHUPA',
+      'HACKS',
+      'FISHERMAN',
+      'GUMMY',
+      'CANDY',
+      'MINT',
+      'LOLLIPOP',
+      'CHOC BAR',
+      'CHOCOLATE',
+      'CHOC ',
+    ],
+  },
+  {
+    group: 'Food & Snacks',
+    subCategory: 'Snacks & Chips (Jajan)',
+    keywords: [
+      'MAMEE',
+      'MI-MI',
+      'MI MI',
+      'MIMI',
+      'TAM TAM',
+      'TAMTAM',
+      'TWISTIES',
+      'SUPER RING',
+      'SUPERRING',
+      'CHEESE RING',
+      'DOUBLE DECKER',
+      'ROLLER COASTER',
+      'ROTA',
+      'CHIPSTER',
+      'MISTER POTATO',
+      'MR POTATO',
+      'PRINGLES',
+      'LAYS',
+      "LAY'S",
+      'CALBEE',
+      'JACKER',
+      'DING DANG',
+      'TORA',
+      'CHEEZELS',
+      'CHICKADEES',
+      'PIATOS',
+      'TAO KAE NOI',
+      'SEAWEED',
+      'RUMPAI LAUT',
+      'KEROPOK',
+      'KEREPEK',
+      'POTATO',
+      'CHIPS',
+      'SNACK',
+      'JAJAN',
+      'TONG GARDEN',
+      'PAGODA',
+      'PEANUT',
+      'CASHEW',
+      'ALMOND',
+      'PISTACHIO',
+      'NUTS',
+      'POPCORN',
+      'MURUKU',
+      'KUACI',
+      'NACHOS',
+      'DORITOS',
+    ],
+  },
+];
+
+export type ClassificationSource = 'override' | 'custom_rule' | 'auto' | 'uncategorized';
+
+export interface ClassifiedProduct {
+  group: ProductCategoryGroup;
+  subCategory: ProductSubCategory;
+  source: ClassificationSource;
+}
+
+export function classifyReportProduct(
+  productName: string,
+  prefs: ReportVendingPrefs,
+): ClassifiedProduct {
+  const cleanName = String(productName || '').trim();
+  const key = normKey(cleanName);
+
+  // 1. Explicit manual override (check normalized key or exact string)
+  const override: ReportCategorySelection | undefined =
+    prefs.productOverrides[key] || prefs.productOverrides[cleanName];
+  if (override) {
+    return {
+      group: override.group,
+      subCategory: override.subCategory,
+      source: 'override',
+    };
+  }
+
+  const hay = ` ${cleanName.toUpperCase()} ${key} `;
+
+  // 2. User-defined custom keyword rules
+  for (const rule of prefs.keywordRules || []) {
+    const kw = String(rule.keyword || '').trim().toUpperCase();
+    if (!kw) continue;
+    const kwNorm = normKey(kw);
+    if (hay.includes(kw) || (kwNorm && hay.includes(kwNorm))) {
+      return {
+        group: rule.group,
+        subCategory: rule.subCategory,
+        source: 'custom_rule',
+      };
+    }
+  }
+
+  // 3. Built-in Malaysian vending taxonomy
+  for (const rule of BUILTIN_CATEGORY_RULES) {
+    for (const kw of rule.keywords) {
+      if (hay.includes(kw)) {
+        return {
+          group: rule.group,
+          subCategory: rule.subCategory,
+          source: 'auto',
+        };
+      }
+    }
+  }
+
+  return {
+    group: 'Other',
+    subCategory: 'Uncategorized',
+    source: 'uncategorized',
+  };
+}
+
+export function classifyReportProductWithCatalog(
+  productName: string,
+  catalogProduct: CatalogProduct | null | undefined,
+  prefs: ReportVendingPrefs,
+): ClassifiedProduct {
+  const cleanName = String(productName || '').trim();
+  const key = normKey(cleanName);
+
+  // 1. Explicit per-report manual override still takes precedence if configured
+  const override: ReportCategorySelection | undefined =
+    prefs.productOverrides[key] || prefs.productOverrides[cleanName];
+  if (override) {
+    return {
+      group: override.group,
+      subCategory: override.subCategory,
+      source: 'override',
+    };
+  }
+
+  // 2. Canonical category from Master Product Catalog
+  if (
+    catalogProduct &&
+    catalogProduct.subCategory &&
+    catalogProduct.subCategory !== 'Uncategorized'
+  ) {
+    return {
+      group: catalogProduct.categoryGroup,
+      subCategory: catalogProduct.subCategory,
+      source: 'override',
+    };
+  }
+
+  // 3. Fallback to keyword & built-in Malaysian taxonomy
+  return classifyReportProduct(productName, prefs);
+}
+
+export interface ReportSaleInput {
+  batch: string;
+  dateIso: string;
+  hour: number;
+  dow: number;
+  machine: string;
+  product: string;
+  qty: number;
+  sales: number;
+  machineCost: number;
+  payment: string;
+  status: string;
+  refunded: boolean;
+}
+
+export interface ReportBankInput {
+  dateIso: string;
+  description: string;
+  category: string;
+  isQR?: boolean;
+  credit: number;
+  debit: number;
+}
+
+export interface ReportCategoryGroupRow {
+  group: ProductCategoryGroup;
+  skuCount: number;
+  unitsSold: number;
+  revenue: number;
+  revenueSharePct: number;
+  cogs: number;
+  grossProfit: number;
+  grossMarginPct: number;
+}
+
+export interface ReportSubCategoryRow {
+  group: ProductCategoryGroup;
+  subCategory: ProductSubCategory;
+  skuCount: number;
+  unitsSold: number;
+  revenue: number;
+  revenueSharePct: number;
+  cogs: number;
+  grossProfit: number;
+  grossMarginPct: number;
+  avgPrice: number;
+}
+
+export type StockRiskLevel = 'out' | 'critical' | 'low' | 'healthy' | 'untracked';
+
+export interface ReportProductKpiRow {
+  product: string;
+  normProductKey: string;
+  group: ProductCategoryGroup;
+  subCategory: ProductSubCategory;
+  categorySource: ClassificationSource;
+  unitsSold: number;
+  orderCount: number;
+  avgPrice: number;
+  revenue: number;
+  unitCost: number | null;
+  costSource: 'purchase' | 'missing';
+  cogs: number;
+  grossProfit: number;
+  grossMarginPct: number | null;
+  inStock: number | null;
+  daysRemaining: number | null;
+  stockRisk: StockRiskLevel;
+  lastSaleDate: string;
+  machines: string[];
+}
+
+export interface ReportMachineKpiRow {
+  machine: string;
+  validOrders: number;
+  failedOrders: number;
+  successRatePct: number;
+  unitsSold: number;
+  revenue: number;
+  revenueSharePct: number;
+  cogs: number;
+  grossProfit: number;
+  grossMarginPct: number;
+  cashlessRevenue: number;
+  cashlessPct: number;
+  avgTicket: number;
+  activeDays: number;
+  dailyAvgRevenue: number;
+}
+
+export interface ReportTimeBucket {
+  key: number;
+  label: string;
+  orders: number;
+  units: number;
+  revenue: number;
+}
+
+export interface ReportStockAlertRow {
+  skuKey: string;
+  productName: string;
+  sizeLabel: string;
+  group: ProductCategoryGroup;
+  subCategory: ProductSubCategory;
+  bought: number;
+  sold: number;
+  inStock: number;
+  counted: number | '';
+  diff: number | '';
+  avgUnitCost: number | null;
+  stockValue: number | null;
+  dailyVelocity: number;
+  daysRemaining: number | null;
+  risk: StockRiskLevel;
+}
+
+export interface ReportVendingAnalytics {
+  kpis: {
+    hasSales: boolean;
+    totalSalesRevenue: number;
+    totalUnitsSold: number;
+    validOrderCount: number;
+    totalAttemptedOrders: number;
+    activeDays: number;
+    dailyAvgRevenue: number;
+    dailyAvgUnits: number;
+    avgTransactionValue: number;
+    failedOrderCount: number;
+    failedAmount: number;
+    unrefundedCount: number;
+    unrefundedAmount: number;
+    refundedCount: number;
+    refundedAmount: number;
+    vendSuccessRatePct: number;
+    cashlessRevenue: number;
+    cashlessOrders: number;
+    cashRevenue: number;
+    cashOrders: number;
+    otherPayRevenue: number;
+    otherPayOrders: number;
+    cashlessMixPct: number;
+    reconciledCogs: number;
+    cogsReceiptMatchedPct: number;
+    cogsMachineFallbackPct: number;
+    grossProfit: number;
+    grossMarginPct: number;
+    bankCashlessCredits: number;
+    cashlessBankVariance: number;
+    operatingExpensesTotal: number;
+    operatingExpensesBreakdown: ReportMonthlyExpense;
+    scopedMonthKeys: string[];
+    monthsWithExpensesCount: number;
+    netProfit: number;
+    netMarginPct: number;
+    periodCapexTotal: number;
+    periodCapexCount: number;
+    totalCapexInvested: number;
+    capexItemCount: number;
+    cumulativeRevenue: number;
+    cumulativeCogs: number;
+    cumulativeGrossProfit: number;
+    cumulativeOpex: number;
+    cumulativeNetOpProfit: number;
+    cumulativeActiveMonths: number;
+    avgMonthlyNetOpProfit: number;
+    roiRecoveredPct: number;
+    roiRemainingAmount: number;
+    estimatedMonthsToRoi: number | null;
+    estimatedRoiMonth: string | null;
+    roiBreakEvenReached: boolean;
+    peakHour: ReportTimeBucket | null;
+    bestDow: ReportTimeBucket | null;
+    totalTrackedSkus: number;
+    outOfStockCount: number;
+    criticalStockCount: number;
+    lowStockCount: number;
+    totalInStockUnits: number;
+    totalStockValue: number;
+    countedSkusCount: number;
+    totalVarianceUnits: number;
+    totalVarianceValue: number;
+    uncategorizedProductCount: number;
+  };
+  categoryGroups: ReportCategoryGroupRow[];
+  subCategories: ReportSubCategoryRow[];
+  products: ReportProductKpiRow[];
+  slowMovers: ReportStockAlertRow[];
+  stockAlerts: ReportStockAlertRow[];
+  machines: ReportMachineKpiRow[];
+  hourly: ReportTimeBucket[];
+  weekday: ReportTimeBucket[];
+  allKnownProducts: string[];
+}
+
+const DOW_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+function isCashPayment(payment: string): boolean {
+  return /\b(?:cash|coin|coins|note|notes|bill|tunai|wang)\b/i.test(payment || '');
+}
+
+function isCashlessPayment(payment: string): boolean {
+  const p = String(payment || '');
+  if (!p || isCashPayment(p)) return false;
+  return /qr|duitnow|tng|touch|boost|grab|shopee|card|visa|master|debit|credit|wallet|alipay|wechat|online|fpx|cashless|paywave|mydebit|ewallet/i.test(
+    p,
+  );
+}
+
+function isCashlessBankCredit(b: ReportBankInput): boolean {
+  if (!(b.credit > 0)) return false;
+  if (b.isQR) return true;
+  const hay = `${b.category || ''} ${b.description || ''}`;
+  return /qr|duitnow|tng|touch|boost|grab|shopee|merchant|vending|e-?wallet|fpx|settlement|pos\s*credit|ipay/i.test(
+    hay,
+  );
+}
+
+function isRowFailed(s: ReportSaleInput): boolean {
+  return Boolean(s.refunded) || isFailedSale(s as unknown as VendingSaleRow);
+}
+
+export function sumMonthlyExpense(e?: ReportMonthlyExpense | null): number {
+  if (!e) return 0;
+  return round2(
+    (e.rent || 0) +
+      (e.electricity || 0) +
+      (e.telemetry || 0) +
+      (e.restockTransport || 0) +
+      (e.other || 0),
+  );
+}
+
+export function sumCapexItems(items?: Array<{ amount?: number }> | null): number {
+  if (!Array.isArray(items) || items.length === 0) return 0;
+  return round2(items.reduce((a, c) => a + (c?.amount || 0), 0));
+}
+
+function addMonthsYm(ym: string, offsetMonths: number): string | null {
+  if (!/^\d{4}-\d{2}$/.test(ym) || !Number.isFinite(offsetMonths)) return null;
+  const [y, m] = ym.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1 + offsetMonths, 1));
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  return `${yy}-${mm}`;
+}
+
+export function computeReportVendingAnalytics(params: {
+  filteredSales: ReportSaleInput[];
+  filteredBank: ReportBankInput[];
+  scopedReceipts: Array<Omit<ReceiptRecord, 'blobs' | 'full'>>;
+  scopedFilePurchases: PurchaseLine[];
+  scopedAllSales: VendingSaleRow[];
+  scopedMappings: Record<string, string>;
+  scopedStockEdits: Record<string, VendingStockEdit>;
+  reportPrefs: ReportVendingPrefs;
+  catalogProducts?: CatalogProduct[];
+  explicitMonthKeys?: string[];
+  machineFilter?: string;
+  capexPeriod?: { mode: 'all' | 'month' | 'range'; month?: string; fromMonth?: string; toMonth?: string };
+}): ReportVendingAnalytics {
+  const {
+    filteredSales,
+    filteredBank,
+    scopedReceipts,
+    scopedFilePurchases,
+    scopedAllSales,
+    scopedMappings,
+    scopedStockEdits,
+    reportPrefs,
+    catalogProducts = [],
+    explicitMonthKeys,
+    machineFilter = 'all',
+    capexPeriod,
+  } = params;
+
+  const catalogIndex = catalogProducts.length ? buildCatalogIndex(catalogProducts) : null;
+
+  // 1. Stock & Reconciled Unit Cost Bridge (read-only across scoped inventory)
+  const stockRecon = computeStockReconciliation({
+    receipts: scopedReceipts,
+    filePurchases: scopedFilePurchases,
+    sales: scopedAllSales,
+    mappings: scopedMappings,
+    stockEdits: scopedStockEdits,
+    products: catalogProducts,
+  });
+
+  const skuByKey = new Map<string, StockSkuRow>();
+  stockRecon.skus.forEach((sku) => {
+    skuByKey.set(sku.skuKey, sku);
+  });
+
+  const saleMatchByNormProd = new Map<string, StockSkuRow>();
+  stockRecon.saleMatches.forEach((m) => {
+    if (m.matchedSkuKey && m.matchedSkuKey !== '__IGNORE__') {
+      const sku = skuByKey.get(m.matchedSkuKey);
+      if (sku) {
+        saleMatchByNormProd.set(normKey(m.productClean), sku);
+      }
+    }
+  });
+
+  // 2. Partition filtered sales into valid vs failed/refunded
+  const validSales: ReportSaleInput[] = [];
+  let failedOrderCount = 0;
+  let failedAmount = 0;
+  let refundedCount = 0;
+  let refundedAmount = 0;
+  let unrefundedCount = 0;
+  let unrefundedAmount = 0;
+
+  for (const s of filteredSales) {
+    const failed = isRowFailed(s);
+    if (failed) {
+      failedOrderCount += 1;
+      failedAmount = round2(failedAmount + (s.sales || 0));
+      if (s.refunded || /refund/i.test(s.status || '')) {
+        refundedCount += 1;
+        refundedAmount = round2(refundedAmount + (s.sales || 0));
+      } else {
+        unrefundedCount += 1;
+        unrefundedAmount = round2(unrefundedAmount + (s.sales || 0));
+      }
+      continue;
+    }
+    validSales.push(s);
+  }
+
+  const activeDaySet = new Set<string>();
+  const monthSet = new Set<string>();
+  validSales.forEach((s) => {
+    if (s.dateIso) {
+      activeDaySet.add(s.dateIso);
+      if (/^\d{4}-\d{2}/.test(s.dateIso)) monthSet.add(s.dateIso.slice(0, 7));
+    }
+  });
+  if (explicitMonthKeys && explicitMonthKeys.length > 0) {
+    explicitMonthKeys.forEach((m) => {
+      if (/^\d{4}-\d{2}$/.test(m)) monthSet.add(m);
+    });
+  }
+  const scopedMonthKeys = [...monthSet].sort();
+
+  const activeDays = activeDaySet.size;
+  const totalSalesRevenue = round2(validSales.reduce((a, s) => a + (s.sales || 0), 0));
+  const totalUnitsSold = validSales.reduce((a, s) => a + (s.qty || 0), 0);
+  const validOrderCount = validSales.length;
+  const totalAttemptedOrders = filteredSales.length;
+  const vendSuccessRatePct =
+    totalAttemptedOrders > 0 ? round2((validOrderCount / totalAttemptedOrders) * 100) : 100;
+  const dailyAvgRevenue = activeDays > 0 ? round2(totalSalesRevenue / activeDays) : 0;
+  const dailyAvgUnits = activeDays > 0 ? round2(totalUnitsSold / activeDays) : 0;
+  const avgTransactionValue = validOrderCount > 0 ? round2(totalSalesRevenue / validOrderCount) : 0;
+
+  // 3. Payment mix & Bank Cashless reconciliation
+  let cashlessRevenue = 0;
+  let cashlessOrders = 0;
+  let cashRevenue = 0;
+  let cashOrders = 0;
+  let otherPayRevenue = 0;
+  let otherPayOrders = 0;
+
+  // 4. COGS, Product, Machine, Hourly, Weekday accumulators
+  let reconciledCogs = 0;
+  let revenueWithReceiptCost = 0;
+  let revenueWithMachineCost = 0;
+
+  const prodAccMap = new Map<
+    string,
+    {
+      product: string;
+      normProductKey: string;
+      catalogProduct: CatalogProduct | null;
+      unitsSold: number;
+      orderCount: number;
+      revenue: number;
+      cogs: number;
+      receiptUnitSum: number;
+      receiptUnits: number;
+      machineCostSum: number;
+      machineUnits: number;
+      lastSaleDate: string;
+      machines: Set<string>;
+      sku: StockSkuRow | null;
+    }
+  >();
+
+  const machineAccMap = new Map<
+    string,
+    {
+      machine: string;
+      validOrders: number;
+      failedOrders: number;
+      unitsSold: number;
+      revenue: number;
+      cogs: number;
+      cashlessRevenue: number;
+      days: Set<string>;
+    }
+  >();
+
+  const ensureMachine = (name: string) => {
+    const key = (name || 'Main machine').trim() || 'Main machine';
+    let m = machineAccMap.get(key);
+    if (!m) {
+      m = {
+        machine: key,
+        validOrders: 0,
+        failedOrders: 0,
+        unitsSold: 0,
+        revenue: 0,
+        cogs: 0,
+        cashlessRevenue: 0,
+        days: new Set(),
+      };
+      machineAccMap.set(key, m);
+    }
+    return m;
+  };
+
+  for (const s of filteredSales) {
+    if (isRowFailed(s)) {
+      ensureMachine(s.machine).failedOrders += 1;
+    }
+  }
+
+  const hourly: ReportTimeBucket[] = Array.from({ length: 24 }, (_, hr) => ({
+    key: hr,
+    label: `${String(hr).padStart(2, '0')}:00`,
+    orders: 0,
+    units: 0,
+    revenue: 0,
+  }));
+
+  const weekday: ReportTimeBucket[] = DOW_LABELS.map((lbl, dow) => ({
+    key: dow,
+    label: lbl,
+    orders: 0,
+    units: 0,
+    revenue: 0,
+  }));
+
+  for (const s of validSales) {
+    const qty = s.qty || 1;
+    const rev = s.sales || 0;
+    const payCash = isCashPayment(s.payment);
+    const payCashless = isCashlessPayment(s.payment);
+
+    if (payCashless) {
+      cashlessRevenue = round2(cashlessRevenue + rev);
+      cashlessOrders += 1;
+    } else if (payCash) {
+      cashRevenue = round2(cashRevenue + rev);
+      cashOrders += 1;
+    } else {
+      otherPayRevenue = round2(otherPayRevenue + rev);
+      otherPayOrders += 1;
+    }
+
+    const rawProdName = s.product || 'Unknown Product';
+    const normRawProd = normKey(rawProdName);
+    const matchedSku = saleMatchByNormProd.get(normRawProd) || null;
+    const matchedCatalog =
+      (matchedSku?.catalogProductId && catalogIndex?.byId.get(matchedSku.catalogProductId)) ||
+      (catalogIndex
+        ? matchCatalogProductForVendingName(
+            rawProdName,
+            scopedMappings,
+            catalogProducts,
+            catalogIndex,
+          )?.product ?? null
+        : null);
+    const canonicalProductName = matchedCatalog
+      ? formatCatalogProductLabel(matchedCatalog)
+      : rawProdName;
+    const prodGroupKey = matchedCatalog ? `cat:${matchedCatalog.id}` : normRawProd;
+
+    const purchaseUnitCost = matchedSku?.avgUnitCost ?? null;
+
+    let lineCost = 0;
+    if (purchaseUnitCost != null && purchaseUnitCost >= 0) {
+      lineCost = round2(purchaseUnitCost * qty);
+      revenueWithReceiptCost = round2(revenueWithReceiptCost + rev);
+    }
+    reconciledCogs = round2(reconciledCogs + lineCost);
+
+    let pa = prodAccMap.get(prodGroupKey);
+    if (!pa) {
+      pa = {
+        product: canonicalProductName,
+        normProductKey: prodGroupKey,
+        catalogProduct: matchedCatalog,
+        unitsSold: 0,
+        orderCount: 0,
+        revenue: 0,
+        cogs: 0,
+        receiptUnitSum: 0,
+        receiptUnits: 0,
+        machineCostSum: 0,
+        machineUnits: 0,
+        lastSaleDate: s.dateIso || '',
+        machines: new Set(),
+        sku: matchedSku,
+      };
+      prodAccMap.set(prodGroupKey, pa);
+    }
+    pa.unitsSold += qty;
+    pa.orderCount += 1;
+    pa.revenue = round2(pa.revenue + rev);
+    pa.cogs = round2(pa.cogs + lineCost);
+    if (purchaseUnitCost != null && purchaseUnitCost >= 0) {
+      pa.receiptUnitSum += purchaseUnitCost * qty;
+      pa.receiptUnits += qty;
+    }
+    if (s.dateIso && s.dateIso > pa.lastSaleDate) pa.lastSaleDate = s.dateIso;
+    if (s.machine) pa.machines.add(s.machine);
+    if (!pa.sku && matchedSku) pa.sku = matchedSku;
+    if (!pa.catalogProduct && matchedCatalog) pa.catalogProduct = matchedCatalog;
+
+    const ma = ensureMachine(s.machine);
+    ma.validOrders += 1;
+    ma.unitsSold += qty;
+    ma.revenue = round2(ma.revenue + rev);
+    ma.cogs = round2(ma.cogs + lineCost);
+    if (payCashless) ma.cashlessRevenue = round2(ma.cashlessRevenue + rev);
+    if (s.dateIso) ma.days.add(s.dateIso);
+
+    const hr = Number.isInteger(s.hour) && s.hour >= 0 && s.hour <= 23 ? s.hour : 12;
+    hourly[hr].orders += 1;
+    hourly[hr].units += qty;
+    hourly[hr].revenue = round2(hourly[hr].revenue + rev);
+
+    const dw = Number.isInteger(s.dow) && s.dow >= 0 && s.dow <= 6 ? s.dow : 0;
+    weekday[dw].orders += 1;
+    weekday[dw].units += qty;
+    weekday[dw].revenue = round2(weekday[dw].revenue + rev);
+  }
+
+  const cashlessMixPct =
+    totalSalesRevenue > 0 ? round2((cashlessRevenue / totalSalesRevenue) * 100) : 0;
+  const cogsReceiptMatchedPct =
+    totalSalesRevenue > 0 ? round2((revenueWithReceiptCost / totalSalesRevenue) * 100) : 0;
+  const cogsMachineFallbackPct =
+    totalSalesRevenue > 0 ? round2((revenueWithMachineCost / totalSalesRevenue) * 100) : 0;
+  const grossProfit = round2(totalSalesRevenue - reconciledCogs);
+  const grossMarginPct =
+    totalSalesRevenue > 0 ? round2((grossProfit / totalSalesRevenue) * 100) : 0;
+
+  const bankCashlessCredits = round2(
+    filteredBank
+      .filter(isCashlessBankCredit)
+      .reduce((a, b) => a + (b.credit || 0), 0),
+  );
+  const cashlessBankVariance = round2(bankCashlessCredits - cashlessRevenue);
+
+  // 5. Operating Expenses across scoped months (report-only)
+  const operatingExpensesBreakdown: ReportMonthlyExpense = {
+    rent: 0,
+    electricity: 0,
+    telemetry: 0,
+    restockTransport: 0,
+    other: 0,
+  };
+  let monthsWithExpensesCount = 0;
+  scopedMonthKeys.forEach((mk) => {
+    const e = reportPrefs.monthlyExpenses[mk];
+    if (!e) return;
+    const t = sumMonthlyExpense(e);
+    if (t > 0) monthsWithExpensesCount += 1;
+    operatingExpensesBreakdown.rent = round2(operatingExpensesBreakdown.rent + (e.rent || 0));
+    operatingExpensesBreakdown.electricity = round2(
+      operatingExpensesBreakdown.electricity + (e.electricity || 0),
+    );
+    operatingExpensesBreakdown.telemetry = round2(
+      operatingExpensesBreakdown.telemetry + (e.telemetry || 0),
+    );
+    operatingExpensesBreakdown.restockTransport = round2(
+      operatingExpensesBreakdown.restockTransport + (e.restockTransport || 0),
+    );
+    operatingExpensesBreakdown.other = round2(operatingExpensesBreakdown.other + (e.other || 0));
+  });
+  const operatingExpensesTotal = sumMonthlyExpense(operatingExpensesBreakdown);
+  const netProfit = round2(grossProfit - operatingExpensesTotal);
+  const netMarginPct = totalSalesRevenue > 0 ? round2((netProfit / totalSalesRevenue) * 100) : 0;
+
+  // 5b. CAPEX & Cumulative ROI / Payback Tracker
+  const allCapex = reportPrefs.capexItems || [];
+  const machineScopedCapex =
+    machineFilter && machineFilter !== 'all'
+      ? allCapex.filter((c) => c.machine === machineFilter)
+      : allCapex;
+
+  const upToMonth =
+    capexPeriod?.mode === 'month' && capexPeriod.month
+      ? capexPeriod.month
+      : capexPeriod?.mode === 'range' && capexPeriod.toMonth
+        ? capexPeriod.toMonth
+        : '';
+
+  const periodCapexItems = machineScopedCapex.filter((c) => {
+    if (capexPeriod?.mode === 'month' && capexPeriod.month) {
+      return c.month === capexPeriod.month;
+    }
+    if (capexPeriod?.mode === 'range') {
+      if (capexPeriod.fromMonth && c.month < capexPeriod.fromMonth) return false;
+      if (capexPeriod.toMonth && c.month > capexPeriod.toMonth) return false;
+    }
+    return true;
+  });
+  const periodCapexTotal = sumCapexItems(periodCapexItems);
+  const periodCapexCount = periodCapexItems.length;
+
+  const cumCapexItems = upToMonth
+    ? machineScopedCapex.filter((c) => c.month <= upToMonth)
+    : machineScopedCapex;
+  const totalCapexInvested = sumCapexItems(cumCapexItems);
+  const capexItemCount = cumCapexItems.length;
+
+  let cumulativeRevenue = 0;
+  let cumulativeCogs = 0;
+  const cumSalesMonths = new Set<string>();
+  for (const s of scopedAllSales) {
+    if (Boolean(s.refunded) || isFailedSale(s)) continue;
+    if (machineFilter && machineFilter !== 'all') {
+      const m = (s.machine || 'Main machine').trim() || 'Main machine';
+      if (m !== machineFilter) continue;
+    }
+    const ym = /^\d{4}-\d{2}/.test(s.dateIso || '') ? s.dateIso.slice(0, 7) : '';
+    if (upToMonth && ym && ym > upToMonth) continue;
+    if (ym) cumSalesMonths.add(ym);
+    const qty = s.qty || 1;
+    const rev = s.sales || 0;
+    cumulativeRevenue = round2(cumulativeRevenue + rev);
+    const rawName = s.productClean || s.productRaw || 'Unknown Product';
+    const matchedSku = saleMatchByNormProd.get(normKey(rawName)) || null;
+    const cpu = matchedSku?.avgUnitCost ?? null;
+    if (cpu != null && cpu >= 0) {
+      cumulativeCogs = round2(cumulativeCogs + cpu * qty);
+    }
+  }
+
+  let cumulativeOpex = 0;
+  Object.entries(reportPrefs.monthlyExpenses || {}).forEach(([mk, exp]) => {
+    if (!/^\d{4}-\d{2}$/.test(mk)) return;
+    if (upToMonth && mk > upToMonth) return;
+    cumulativeOpex = round2(cumulativeOpex + sumMonthlyExpense(exp));
+  });
+
+  const cumulativeGrossProfit = round2(cumulativeRevenue - cumulativeCogs);
+  const cumulativeNetOpProfit = round2(cumulativeGrossProfit - cumulativeOpex);
+  const cumulativeActiveMonths = cumSalesMonths.size;
+  const avgMonthlyNetOpProfit =
+    cumulativeActiveMonths > 0 ? round2(cumulativeNetOpProfit / cumulativeActiveMonths) : 0;
+  const roiBreakEvenReached =
+    totalCapexInvested > 0 && cumulativeNetOpProfit >= totalCapexInvested;
+  const roiRemainingAmount =
+    totalCapexInvested > 0 ? round2(Math.max(0, totalCapexInvested - cumulativeNetOpProfit)) : 0;
+  const roiRecoveredPct =
+    totalCapexInvested > 0
+      ? round2(Math.max(0, (cumulativeNetOpProfit / totalCapexInvested) * 100))
+      : 0;
+  const estimatedMonthsToRoi =
+    totalCapexInvested <= 0
+      ? null
+      : roiBreakEvenReached
+        ? 0
+        : avgMonthlyNetOpProfit > 0
+          ? round2(roiRemainingAmount / avgMonthlyNetOpProfit)
+          : null;
+  const latestCumMonth =
+    [...cumSalesMonths].sort().pop() ||
+    upToMonth ||
+    cumCapexItems.map((c) => c.month).sort().pop() ||
+    '';
+  const estimatedRoiMonth =
+    estimatedMonthsToRoi != null && estimatedMonthsToRoi > 0 && latestCumMonth
+      ? addMonthsYm(latestCumMonth, Math.ceil(estimatedMonthsToRoi))
+      : null;
+
+  // 6. Products + Category Rollups
+  const products: ReportProductKpiRow[] = [];
+  const allKnownProductMap = new Map<string, string>();
+  const skuDailyVelocityMap = new Map<string, number>();
+
+  for (const pa of prodAccMap.values()) {
+    allKnownProductMap.set(pa.normProductKey, pa.product);
+    const matchedCatalog =
+      pa.catalogProduct ||
+      (pa.sku?.catalogProductId && catalogIndex?.byId.get(pa.sku.catalogProductId)) ||
+      (catalogIndex
+        ? matchCatalogProductForVendingName(
+            pa.product,
+            scopedMappings,
+            catalogProducts,
+            catalogIndex,
+          )?.product ?? null
+        : null);
+    const cat = classifyReportProductWithCatalog(pa.product, matchedCatalog, reportPrefs);
+    const avgPrice = pa.unitsSold > 0 ? round2(pa.revenue / pa.unitsSold) : 0;
+    const costSource: 'purchase' | 'missing' = pa.receiptUnits > 0 ? 'purchase' : 'missing';
+    const unitCost =
+      pa.receiptUnits > 0 ? round2(pa.receiptUnitSum / pa.receiptUnits) : null;
+    const gp = round2(pa.revenue - pa.cogs);
+    const gmPct =
+      costSource === 'purchase' && pa.revenue > 0 ? round2((gp / pa.revenue) * 100) : null;
+
+    const dailyVel = activeDays > 0 ? pa.unitsSold / activeDays : 0;
+    if (pa.sku) {
+      skuDailyVelocityMap.set(
+        pa.sku.skuKey,
+        (skuDailyVelocityMap.get(pa.sku.skuKey) || 0) + dailyVel,
+      );
+    }
+
+    const inStock = pa.sku ? pa.sku.inStock : null;
+    let daysRemaining: number | null = null;
+    let stockRisk: StockRiskLevel = 'untracked';
+    if (inStock != null) {
+      if (inStock <= 0) {
+        stockRisk = 'out';
+        daysRemaining = 0;
+      } else if (dailyVel > 0) {
+        daysRemaining = round2(inStock / dailyVel);
+        stockRisk = daysRemaining < 3 ? 'critical' : daysRemaining < 7 ? 'low' : 'healthy';
+      } else {
+        stockRisk = inStock <= 5 ? 'low' : 'healthy';
+      }
+    }
+
+    products.push({
+      product: pa.product,
+      normProductKey: pa.normProductKey,
+      group: cat.group,
+      subCategory: cat.subCategory,
+      categorySource: cat.source,
+      unitsSold: pa.unitsSold,
+      orderCount: pa.orderCount,
+      avgPrice,
+      revenue: pa.revenue,
+      unitCost,
+      costSource,
+      cogs: pa.cogs,
+      grossProfit: gp,
+      grossMarginPct: gmPct,
+      inStock,
+      daysRemaining,
+      stockRisk,
+      lastSaleDate: pa.lastSaleDate,
+      machines: [...pa.machines].sort(),
+    });
+  }
+  products.sort((a, b) => b.revenue - a.revenue);
+
+  // Also ensure every tracked SKU and every scoped sale appears in allKnownProducts
+  stockRecon.skus.forEach((sku) => {
+    const cat =
+      sku.catalogProductId && catalogIndex
+        ? catalogIndex.byId.get(sku.catalogProductId) || null
+        : null;
+    const k = cat ? `cat:${cat.id}` : normKey(sku.productName);
+    const label = cat ? formatCatalogProductLabel(cat) : sku.productName;
+    if (k && !allKnownProductMap.has(k)) allKnownProductMap.set(k, label);
+  });
+  scopedAllSales.forEach((s) => {
+    const n = s.productClean || s.productRaw || '';
+    const cat =
+      n && catalogIndex
+        ? matchCatalogProductForVendingName(
+            n,
+            scopedMappings,
+            catalogProducts,
+            catalogIndex,
+          )?.product || null
+        : null;
+    const k = cat ? `cat:${cat.id}` : normKey(n);
+    const label = cat ? formatCatalogProductLabel(cat) : n;
+    if (k && !allKnownProductMap.has(k)) allKnownProductMap.set(k, label);
+  });
+
+  // Group & Sub-category Rollups
+  const groupAcc = new Map<
+    ProductCategoryGroup,
+    { skuSet: Set<string>; unitsSold: number; revenue: number; cogs: number }
+  >();
+  REPORT_CATEGORY_GROUPS.forEach((g) => {
+    groupAcc.set(g, { skuSet: new Set(), unitsSold: 0, revenue: 0, cogs: 0 });
+  });
+
+  const subAcc = new Map<
+    ProductSubCategory,
+    {
+      group: ProductCategoryGroup;
+      skuSet: Set<string>;
+      unitsSold: number;
+      revenue: number;
+      cogs: number;
+    }
+  >();
+
+  for (const p of products) {
+    const ga = groupAcc.get(p.group)!;
+    ga.skuSet.add(p.normProductKey);
+    ga.unitsSold += p.unitsSold;
+    ga.revenue = round2(ga.revenue + p.revenue);
+    ga.cogs = round2(ga.cogs + p.cogs);
+
+    let sa = subAcc.get(p.subCategory);
+    if (!sa) {
+      sa = {
+        group: p.group,
+        skuSet: new Set(),
+        unitsSold: 0,
+        revenue: 0,
+        cogs: 0,
+      };
+      subAcc.set(p.subCategory, sa);
+    }
+    sa.skuSet.add(p.normProductKey);
+    sa.unitsSold += p.unitsSold;
+    sa.revenue = round2(sa.revenue + p.revenue);
+    sa.cogs = round2(sa.cogs + p.cogs);
+  }
+
+  const categoryGroups: ReportCategoryGroupRow[] = REPORT_CATEGORY_GROUPS.map((g) => {
+    const a = groupAcc.get(g)!;
+    const gp = round2(a.revenue - a.cogs);
+    return {
+      group: g,
+      skuCount: a.skuSet.size,
+      unitsSold: a.unitsSold,
+      revenue: a.revenue,
+      revenueSharePct: totalSalesRevenue > 0 ? round2((a.revenue / totalSalesRevenue) * 100) : 0,
+      cogs: a.cogs,
+      grossProfit: gp,
+      grossMarginPct: a.revenue > 0 ? round2((gp / a.revenue) * 100) : 0,
+    };
+  });
+
+  const subCategories: ReportSubCategoryRow[] = [...subAcc.entries()]
+    .map(([subCategory, a]) => {
+      const gp = round2(a.revenue - a.cogs);
+      return {
+        group: a.group,
+        subCategory,
+        skuCount: a.skuSet.size,
+        unitsSold: a.unitsSold,
+        revenue: a.revenue,
+        revenueSharePct: totalSalesRevenue > 0 ? round2((a.revenue / totalSalesRevenue) * 100) : 0,
+        cogs: a.cogs,
+        grossProfit: gp,
+        grossMarginPct: a.revenue > 0 ? round2((gp / a.revenue) * 100) : 0,
+        avgPrice: a.unitsSold > 0 ? round2(a.revenue / a.unitsSold) : 0,
+      };
+    })
+    .sort((a, b) => b.revenue - a.revenue);
+
+  // 7. Machine Leaderboard
+  const machines: ReportMachineKpiRow[] = [...machineAccMap.values()]
+    .map((m) => {
+      const attempts = m.validOrders + m.failedOrders;
+      const gp = round2(m.revenue - m.cogs);
+      const daysCount = m.days.size;
+      return {
+        machine: m.machine,
+        validOrders: m.validOrders,
+        failedOrders: m.failedOrders,
+        successRatePct: attempts > 0 ? round2((m.validOrders / attempts) * 100) : 100,
+        unitsSold: m.unitsSold,
+        revenue: m.revenue,
+        revenueSharePct: totalSalesRevenue > 0 ? round2((m.revenue / totalSalesRevenue) * 100) : 0,
+        cogs: m.cogs,
+        grossProfit: gp,
+        grossMarginPct: m.revenue > 0 ? round2((gp / m.revenue) * 100) : 0,
+        cashlessRevenue: m.cashlessRevenue,
+        cashlessPct: m.revenue > 0 ? round2((m.cashlessRevenue / m.revenue) * 100) : 0,
+        avgTicket: m.validOrders > 0 ? round2(m.revenue / m.validOrders) : 0,
+        activeDays: daysCount,
+        dailyAvgRevenue: daysCount > 0 ? round2(m.revenue / daysCount) : 0,
+      };
+    })
+    .sort((a, b) => b.revenue - a.revenue);
+
+  // 8. Stock Health, Stockout Risk, Variance & Slow Movers
+  let outOfStockCount = 0;
+  let criticalStockCount = 0;
+  let lowStockCount = 0;
+  let countedSkusCount = 0;
+  let totalVarianceUnits = 0;
+  let totalVarianceValue = 0;
+
+  const stockAlertsAll: ReportStockAlertRow[] = stockRecon.skus.map((sku) => {
+    const matchedCatalog =
+      sku.catalogProductId && catalogIndex ? catalogIndex.byId.get(sku.catalogProductId) || null : null;
+    const cat = classifyReportProductWithCatalog(sku.productName, matchedCatalog, reportPrefs);
+    const vel = round2(skuDailyVelocityMap.get(sku.skuKey) || 0);
+    let daysRemaining: number | null = null;
+    let risk: StockRiskLevel = 'healthy';
+    if (sku.inStock <= 0) {
+      risk = 'out';
+      daysRemaining = 0;
+      outOfStockCount += 1;
+    } else if (vel > 0) {
+      daysRemaining = round2(sku.inStock / vel);
+      if (daysRemaining < 3) {
+        risk = 'critical';
+        criticalStockCount += 1;
+      } else if (daysRemaining < 7) {
+        risk = 'low';
+        lowStockCount += 1;
+      }
+    } else if (sku.inStock <= 5) {
+      risk = 'low';
+      lowStockCount += 1;
+    }
+
+    if (typeof sku.counted === 'number' && typeof sku.diff === 'number') {
+      countedSkusCount += 1;
+      totalVarianceUnits = round2(totalVarianceUnits + sku.diff);
+      if (sku.avgUnitCost != null) {
+        totalVarianceValue = round2(totalVarianceValue + sku.diff * sku.avgUnitCost);
+      }
+    }
+
+    return {
+      skuKey: sku.skuKey,
+      productName: sku.productName,
+      sizeLabel: sku.sizeLabel,
+      group: cat.group,
+      subCategory: cat.subCategory,
+      bought: sku.bought,
+      sold: sku.sold,
+      inStock: sku.inStock,
+      counted: sku.counted,
+      diff: sku.diff,
+      avgUnitCost: sku.avgUnitCost,
+      stockValue: sku.stockValue,
+      dailyVelocity: vel,
+      daysRemaining,
+      risk,
+    };
+  });
+
+  const riskOrder: Record<StockRiskLevel, number> = {
+    out: 0,
+    critical: 1,
+    low: 2,
+    healthy: 3,
+    untracked: 4,
+  };
+
+  const stockAlerts = stockAlertsAll
+    .filter((r) => r.risk === 'out' || r.risk === 'critical' || r.risk === 'low')
+    .sort(
+      (a, b) =>
+        riskOrder[a.risk] - riskOrder[b.risk] ||
+        (a.daysRemaining ?? 999) - (b.daysRemaining ?? 999),
+    );
+
+  const slowMovers = stockAlertsAll
+    .filter((r) => r.inStock > 0 && r.dailyVelocity <= 0.15)
+    .sort((a, b) => (b.stockValue ?? b.inStock) - (a.stockValue ?? a.inStock));
+
+  const peakHour =
+    validOrderCount > 0
+      ? hourly.slice().sort((a, b) => b.revenue - a.revenue || b.orders - a.orders)[0]
+      : null;
+  const bestDow =
+    validOrderCount > 0
+      ? weekday.slice().sort((a, b) => b.revenue - a.revenue || b.orders - a.orders)[0]
+      : null;
+
+  const allKnownProducts = [...allKnownProductMap.values()].sort((a, b) => a.localeCompare(b));
+  const uncategorizedProductCount = allKnownProducts.filter((name) => {
+    const matchedCat = catalogIndex
+      ? catalogIndex.byNameOnly.get(normCatalogText(name))?.[0] ||
+        matchCatalogProductForVendingName(name, scopedMappings, catalogProducts, catalogIndex)?.product ||
+        null
+      : null;
+    return classifyReportProductWithCatalog(name, matchedCat, reportPrefs).group === 'Other';
+  }).length;
+
+  return {
+    kpis: {
+      hasSales: filteredSales.length > 0,
+      totalSalesRevenue,
+      totalUnitsSold,
+      validOrderCount,
+      totalAttemptedOrders,
+      activeDays,
+      dailyAvgRevenue,
+      dailyAvgUnits,
+      avgTransactionValue,
+      failedOrderCount,
+      failedAmount,
+      unrefundedCount,
+      unrefundedAmount,
+      refundedCount,
+      refundedAmount,
+      vendSuccessRatePct,
+      cashlessRevenue,
+      cashlessOrders,
+      cashRevenue,
+      cashOrders,
+      otherPayRevenue,
+      otherPayOrders,
+      cashlessMixPct,
+      reconciledCogs,
+      cogsReceiptMatchedPct,
+      cogsMachineFallbackPct,
+      grossProfit,
+      grossMarginPct,
+      bankCashlessCredits,
+      cashlessBankVariance,
+      operatingExpensesTotal,
+      operatingExpensesBreakdown,
+      scopedMonthKeys,
+      monthsWithExpensesCount,
+      netProfit,
+      netMarginPct,
+      periodCapexTotal,
+      periodCapexCount,
+      totalCapexInvested,
+      capexItemCount,
+      cumulativeRevenue,
+      cumulativeCogs,
+      cumulativeGrossProfit,
+      cumulativeOpex,
+      cumulativeNetOpProfit,
+      cumulativeActiveMonths,
+      avgMonthlyNetOpProfit,
+      roiRecoveredPct,
+      roiRemainingAmount,
+      estimatedMonthsToRoi,
+      estimatedRoiMonth,
+      roiBreakEvenReached,
+      peakHour,
+      bestDow,
+      totalTrackedSkus: stockRecon.skus.length,
+      outOfStockCount,
+      criticalStockCount,
+      lowStockCount,
+      totalInStockUnits: stockRecon.totals.totalInStockUnits,
+      totalStockValue: stockRecon.totals.totalStockValue,
+      countedSkusCount,
+      totalVarianceUnits,
+      totalVarianceValue,
+      uncategorizedProductCount,
+    },
+    categoryGroups,
+    subCategories,
+    products,
+    slowMovers,
+    stockAlerts,
+    machines,
+    hourly,
+    weekday,
+    allKnownProducts,
+  };
+}
+
+===== FILE: src/services/reportPdfExport.ts =====
+import jsPDF, { GState } from 'jspdf';
+import autoTable from 'jspdf-autotable';
+import { toCanvas } from 'html-to-image';
+import type {
+  ProductCategoryGroup,
+  ProductSubCategory,
+  ReportVendingPrefs,
+} from '../types/app';
+import type {
+  ReportProductKpiRow,
+  ReportSubCategoryRow,
+  ReportVendingAnalytics,
+} from './reportKpiLogic';
+import { fmtMoney, round2, triggerDownload } from './storage';
+
+export type PdfPageMode = 'auto' | 'a4' | 'a3';
+export type PdfRenderMode = 'selected' | 'screen';
+
+const DEFAULT_LOGO_PATH = '/assets/aistudio/KomasPutra-300_db39d4ae.png';
+
+const SLICE_PALETTE_RGB: Array<[number, number, number]> = [
+  [0, 87, 168], // Komas Royal Blue
+  [0, 168, 63], // Komas Green
+  [212, 155, 26], // Komas Gold
+  [225, 29, 72], // Crimson
+  [124, 58, 237], // Violet
+  [8, 145, 178], // Cyan
+  [234, 88, 12], // Orange
+  [71, 85, 105], // Slate
+];
+
+export interface PdfActiveViewState {
+  heroChartType: 'bar' | 'pie' | 'radar';
+  heroMetricFocus: 'profit' | 'sales';
+  heroGroupScope: 'all' | ProductCategoryGroup;
+  analyticsGroupFilter: 'all' | ProductCategoryGroup;
+  analyticsSubFilter: ProductSubCategory | 'all';
+  analyticsSearch: string;
+  analyticsDrillView: 'products' | 'stock_risk' | 'slow_movers';
+  timeChartMode: 'hour' | 'dow';
+  detailView: 'receipts' | 'bank' | 'sales' | 'batches';
+  filteredProducts: ReportProductKpiRow[];
+  filteredSubCategories: ReportSubCategoryRow[];
+  detailReceipts: Array<{
+    date: string;
+    batch: string;
+    supplier: string;
+    receiptNo: string;
+    total: number;
+    name: string;
+  }>;
+  detailBank: Array<{
+    dateIso: string;
+    batch: string;
+    statement: string;
+    category: string;
+    description: string;
+    debit: number;
+    credit: number;
+    balance: number;
+  }>;
+  detailSales: Array<{
+    dateIso: string;
+    batch: string;
+    machine: string;
+    product: string;
+    qty: number;
+    sales: number;
+    payment: string;
+    status: string;
+    refunded: boolean;
+  }>;
+  detailArchives: Array<{
+    label: string;
+    periodStart: string;
+    periodEnd: string;
+    receiptsCount: number;
+    statementsCount: number;
+    salesCount: number;
+    archivedByEmail: string;
+    archivedAt: string;
+  }>;
+}
+
+export interface PdfExportPayload {
+  pageMode: PdfPageMode;
+  reportTitle: string;
+  reportStamp: string;
+  periodLabel: string;
+  scopeLabel: string;
+  machineFilter: string;
+  currency: string;
+  logoPath?: string;
+  totals: {
+    receiptsCount: number;
+    receiptsTotal: number;
+    bankCount: number;
+    bankCredit: number;
+    bankDebit: number;
+    bankNet: number;
+    salesCount: number;
+    salesUnits: number;
+    salesTotal: number;
+    netOperating: number;
+  };
+  monthlySummary: Array<{
+    month: string;
+    receiptCount: number;
+    receiptsTotal: number;
+    bankCredits: number;
+    bankDebits: number;
+    salesTotal: number;
+    salesUnits: number;
+    opex?: number;
+    capex?: number;
+  }>;
+  analytics: ReportVendingAnalytics;
+  reportPrefs: ReportVendingPrefs;
+  viewState?: PdfActiveViewState;
+}
+
+async function loadLogoPngDataUrl(src: string): Promise<string | null> {
+  if (typeof window === 'undefined' || typeof Image === 'undefined') return null;
+  return new Promise((resolve) => {
+    try {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        try {
+          const w = img.naturalWidth || 300;
+          const h = img.naturalHeight || 300;
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve(null);
+            return;
+          }
+          ctx.drawImage(img, 0, 0, w, h);
+          resolve(canvas.toDataURL('image/png'));
+        } catch {
+          resolve(null);
+        }
+      };
+      img.onerror = () => resolve(null);
+      img.src = src;
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export function resolvePdfPageFormat(
+  pageMode: PdfPageMode,
+  analytics: ReportVendingAnalytics,
+  monthlyCount: number,
+): 'a4' | 'a3' {
+  if (pageMode === 'a4' || pageMode === 'a3') return pageMode;
+  const isDense =
+    analytics.products.length > 30 ||
+    analytics.machines.length > 5 ||
+    analytics.subCategories.length > 10 ||
+    monthlyCount > 12;
+  return isDense ? 'a3' : 'a4';
+}
+
+function polarPt(cx: number, cy: number, r: number, angleDeg: number) {
+  const rad = ((angleDeg - 90) * Math.PI) / 180;
+  return {
+    x: cx + r * Math.cos(rad),
+    y: cy + r * Math.sin(rad),
+  };
+}
+
+function drawPolygon(
+  doc: jsPDF,
+  pts: Array<{ x: number; y: number }>,
+  style: 'F' | 'S' | 'FD',
+) {
+  if (pts.length < 3) return;
+  const deltas: Array<[number, number]> = [];
+  for (let i = 1; i < pts.length; i++) {
+    deltas.push([pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y]);
+  }
+  doc.lines(deltas, pts[0].x, pts[0].y, [1, 1], style, true);
+}
+
+function drawDonutSlice(
+  doc: jsPDF,
+  cx: number,
+  cy: number,
+  rOuter: number,
+  rInner: number,
+  startDeg: number,
+  endDeg: number,
+  rgb: [number, number, number],
+) {
+  const sweep = endDeg - startDeg;
+  if (sweep <= 0.1) return;
+  const steps = Math.max(4, Math.ceil(sweep / 4));
+  const pts: Array<{ x: number; y: number }> = [];
+  for (let i = 0; i <= steps; i++) {
+    const a = startDeg + (sweep * i) / steps;
+    pts.push(polarPt(cx, cy, rOuter, a));
+  }
+  for (let i = steps; i >= 0; i--) {
+    const a = startDeg + (sweep * i) / steps;
+    pts.push(polarPt(cx, cy, rInner, a));
+  }
+  doc.setFillColor(rgb[0], rgb[1], rgb[2]);
+  doc.setDrawColor(255, 255, 255);
+  doc.setLineWidth(0.35);
+  drawPolygon(doc, pts, 'FD');
+}
+
+function getLastTableY(doc: jsPDF, fallback: number): number {
+  return (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY || fallback;
+}
+
+export async function buildAndDownloadReportPdf(payload: PdfExportPayload): Promise<{
+  filename: string;
+  formatUsed: 'a4' | 'a3';
+}> {
+  const {
+    pageMode,
+    reportTitle,
+    reportStamp,
+    periodLabel,
+    scopeLabel,
+    machineFilter,
+    currency,
+    logoPath = DEFAULT_LOGO_PATH,
+    totals,
+    monthlySummary,
+    analytics,
+    reportPrefs,
+    viewState,
+  } = payload;
+
+  const [logoDataUrl] = await Promise.all([loadLogoPngDataUrl(logoPath)]);
+
+  const heroChartType = viewState?.heroChartType ?? 'bar';
+  const heroMetricFocus = viewState?.heroMetricFocus ?? 'profit';
+  const heroGroupScope = viewState?.heroGroupScope ?? 'all';
+  const analyticsGroupFilter = viewState?.analyticsGroupFilter ?? 'all';
+  const analyticsSubFilter = viewState?.analyticsSubFilter ?? 'all';
+  const analyticsSearch = viewState?.analyticsSearch ?? '';
+  const analyticsDrillView = viewState?.analyticsDrillView ?? 'products';
+  const timeChartMode = viewState?.timeChartMode ?? 'hour';
+  const detailView = viewState?.detailView ?? 'receipts';
+
+  const formatUsed = resolvePdfPageFormat(pageMode, analytics, monthlySummary.length);
+  const doc = new jsPDF({
+    orientation: 'landscape',
+    unit: 'mm',
+    format: formatUsed,
+  });
+
+  const pageW = doc.internal.pageSize.getWidth();
+  const pageH = doc.internal.pageSize.getHeight();
+  const margin = 12;
+  const contentW = pageW - margin * 2;
+  const isA3 = formatUsed === 'a3';
+  const baseFont = isA3 ? 8.5 : 7.5;
+
+  const {
+    kpis,
+    subCategories,
+    categoryGroups,
+    machines,
+    products,
+    stockAlerts,
+    slowMovers,
+    hourly,
+    weekday,
+  } = analytics;
+
+  const activeProducts = viewState?.filteredProducts ?? products;
+  const activeSubCategories = viewState?.filteredSubCategories ?? subCategories;
+
+  // Scope hero sub-categories matching hero buttons
+  const heroSubs = (
+    heroGroupScope === 'all'
+      ? subCategories
+      : subCategories.filter((s) => s.group === heroGroupScope)
+  )
+    .slice()
+    .sort((a, b) =>
+      heroMetricFocus === 'profit'
+        ? b.grossProfit - a.grossProfit || b.revenue - a.revenue
+        : b.revenue - a.revenue || b.grossProfit - a.grossProfit,
+    );
+
+  // --- Top Header Banner (Komas Putra Royal Blue + Kelly Green Rule + Logo) ---
+  doc.setFillColor(0, 87, 168);
+  doc.rect(0, 0, pageW, 21, 'F');
+  doc.setFillColor(0, 168, 63);
+  doc.rect(0, 21, pageW, 1.3, 'F');
+
+  let textStartX = margin;
+  if (logoDataUrl) {
+    doc.setFillColor(255, 255, 255);
+    doc.roundedRect(margin, 2.75, 15.5, 15.5, 2, 2, 'F');
+    doc.addImage(logoDataUrl, 'PNG', margin + 1, 3.75, 13.5, 13.5);
+    textStartX = margin + 19;
+  }
+
+  doc.setTextColor(255, 255, 255);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(isA3 ? 14 : 12);
+  doc.text(reportTitle, textStartX, 9.6);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(isA3 ? 8.8 : 7.8);
+  const heroModeLbl =
+    heroChartType === 'radar' ? 'Radar' : heroChartType === 'pie' ? 'Pie / Donut' : 'Horizontal Bar';
+  const focusLbl = heroMetricFocus === 'profit' ? 'Most Profit' : 'Top Sales';
+  const metaLine = `Period: ${periodLabel}  |  Scope: ${scopeLabel}  |  Machine: ${
+    machineFilter === 'all' ? 'All' : machineFilter
+  }  |  View: ${heroModeLbl} (${focusLbl}${heroGroupScope !== 'all' ? ` Â· ${heroGroupScope}` : ''})`;
+  doc.text(metaLine, textStartX, 16.0);
+
+  const generatedStr = new Date().toISOString().slice(0, 16).replace('T', ' ');
+  doc.text(`Generated ${generatedStr}`, pageW - margin, 16.0, { align: 'right' });
+
+  let y = 27.5;
+
+  // --- Executive KPI Cards Row ---
+  const kpiCards = [
+    {
+      title: 'Vending Sales & Velocity',
+      value: `${currency} ${fmtMoney(kpis.totalSalesRevenue)}`,
+      sub: `${kpis.totalUnitsSold} units Â· ${currency} ${fmtMoney(kpis.dailyAvgRevenue)}/day (${kpis.activeDays}d)`,
+    },
+    {
+      title: 'Gross Profit & Margin',
+      value: `${currency} ${fmtMoney(kpis.grossProfit)} (${kpis.grossMarginPct.toFixed(1)}%)`,
+      sub: `COGS ${currency} ${fmtMoney(kpis.reconciledCogs)} (${kpis.cogsReceiptMatchedPct.toFixed(0)}% purchase)`,
+    },
+    {
+      title: 'Net Operating Profit & ROI',
+      value: `${currency} ${fmtMoney(kpis.netProfit)} (${kpis.netMarginPct.toFixed(1)}%)`,
+      sub:
+        kpis.totalCapexInvested > 0
+          ? `Opex ${currency} ${fmtMoney(kpis.operatingExpensesTotal)} Â· CAPEX ${currency} ${fmtMoney(kpis.totalCapexInvested)} (${kpis.roiRecoveredPct.toFixed(0)}% ROI)`
+          : `Opex ${currency} ${fmtMoney(kpis.operatingExpensesTotal)} Â· Receipts ${currency} ${fmtMoney(totals.receiptsTotal)}`,
+    },
+    {
+      title: 'Vend Health & Cashless Match',
+      value: `${kpis.vendSuccessRatePct.toFixed(1)}% Vend OK`,
+      sub: `Cashless ${kpis.cashlessMixPct.toFixed(0)}% Â· Bank Diff ${currency} ${fmtMoney(kpis.cashlessBankVariance)}`,
+    },
+  ];
+
+  const cardGap = 4;
+  const cardW = (contentW - cardGap * 3) / 4;
+  const cardH = 16.5;
+  kpiCards.forEach((c, idx) => {
+    const cx = margin + idx * (cardW + cardGap);
+    doc.setDrawColor(214, 222, 220);
+    doc.setFillColor(246, 249, 253);
+    doc.roundedRect(cx, y, cardW, cardH, 2, 2, 'FD');
+
+    doc.setTextColor(75, 95, 118);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7);
+    doc.text(c.title.toUpperCase(), cx + 3, y + 4.6);
+
+    doc.setTextColor(18, 35, 58);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(isA3 ? 10.5 : 9.5);
+    doc.text(c.value, cx + 3, y + 10.0);
+
+    doc.setTextColor(85, 102, 120);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.8);
+    doc.text(c.sub, cx + 3, y + 14.2, { maxWidth: cardW - 6 });
+  });
+
+  y += cardH + 5.5;
+
+  // --- Hero Chart Section (Mirrors Selected Chart: Radar / Pie / Horizontal Bar + Spotlight) ---
+  const heroTitle =
+    heroChartType === 'radar'
+      ? `Category Sales & Profit Radar (${heroGroupScope === 'all' ? 'All Categories' : heroGroupScope} Â· Ranked by ${focusLbl})`
+      : heroChartType === 'pie'
+        ? `Category ${heroMetricFocus === 'profit' ? 'Profit' : 'Sales'} Share (${heroGroupScope === 'all' ? 'All Categories' : heroGroupScope})`
+        : `Sales & Gross Profit by Category (${heroGroupScope === 'all' ? 'All Categories' : heroGroupScope} Â· Ranked by ${focusLbl})`;
+
+  doc.setTextColor(18, 35, 58);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(isA3 ? 11 : 10);
+  doc.text(heroTitle, margin, y);
+
+  if (heroChartType !== 'pie') {
+    doc.setFontSize(7.5);
+    doc.setFont('helvetica', 'normal');
+    doc.setFillColor(0, 87, 168);
+    doc.rect(pageW - margin - 62, y - 3, 3.5, 2.5, 'F');
+    doc.text('Sales Revenue', pageW - margin - 57, y - 0.8);
+    doc.setFillColor(0, 168, 63);
+    doc.rect(pageW - margin - 30, y - 3, 3.5, 2.5, 'F');
+    doc.text('Gross Profit', pageW - margin - 25, y - 0.8);
+  }
+
+  y += 2.8;
+
+  if (heroSubs.length > 0) {
+    const heroBoxH = isA3 ? 90 : 72;
+    const spotlightW = isA3 ? 94 : 76;
+    const chartBoxW = contentW - spotlightW - 3.5;
+
+    // Outer container card
+    doc.setDrawColor(214, 222, 228);
+    doc.setFillColor(255, 255, 255);
+    doc.roundedRect(margin, y, chartBoxW, heroBoxH, 2, 2, 'FD');
+
+    doc.setFillColor(246, 249, 253);
+    doc.roundedRect(margin + chartBoxW + 3.5, y, spotlightW, heroBoxH, 2, 2, 'FD');
+
+    // Draw selected chart inside chartBoxW
+    const radarAxes = heroSubs.slice(0, 8);
+    if (heroChartType === 'radar' && radarAxes.length >= 3) {
+      const cx = margin + chartBoxW / 2;
+      const cy = y + heroBoxH / 2 + 1;
+      const radius = isA3 ? 30 : 23;
+      const n = radarAxes.length;
+      const maxAxisVal = Math.max(
+        1,
+        ...radarAxes.map((a) => Math.max(a.revenue, Math.max(0, a.grossProfit))),
+      );
+
+      // Grid polygons
+      [0.25, 0.5, 0.75, 1].forEach((ring) => {
+        const ringPts = radarAxes.map((_, i) => polarPt(cx, cy, radius * ring, (360 / n) * i));
+        doc.setDrawColor(210, 220, 232);
+        doc.setLineWidth(ring === 1 ? 0.35 : 0.2);
+        drawPolygon(doc, ringPts, 'S');
+      });
+
+      // Radial spokes + axis labels
+      radarAxes.forEach((a, i) => {
+        const angle = (360 / n) * i;
+        const outer = polarPt(cx, cy, radius, angle);
+        doc.setDrawColor(215, 224, 234);
+        doc.setLineWidth(0.2);
+        doc.line(cx, cy, outer.x, outer.y);
+
+        const lblPos = polarPt(cx, cy, radius + (isA3 ? 7 : 5.5), angle);
+        const align: 'left' | 'center' | 'right' =
+          Math.abs(lblPos.x - cx) < 4 ? 'center' : lblPos.x > cx ? 'left' : 'right';
+        const shortName =
+          a.subCategory.length > 18 ? `${a.subCategory.slice(0, 16)}..` : a.subCategory;
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(isA3 ? 7.5 : 6.6);
+        doc.setTextColor(21, 37, 58);
+        doc.text(shortName, lblPos.x, lblPos.y - 0.4, { align });
+
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(isA3 ? 7 : 6.1);
+        doc.setTextColor(0, 153, 58);
+        doc.text(`+${currency} ${fmtMoney(a.grossProfit)}`, lblPos.x, lblPos.y + 2.6, { align });
+      });
+
+      const ptFor = (idx: number, val: number) => {
+        const ratio = Math.max(0, Math.min(1, val / maxAxisVal));
+        return polarPt(cx, cy, radius * ratio, (360 / n) * idx);
+      };
+
+      const salesPts = radarAxes.map((a, i) => ptFor(i, a.revenue));
+      const profitPts = radarAxes.map((a, i) => ptFor(i, Math.max(0, a.grossProfit)));
+
+      // Sales area polygon
+      doc.setGState(new GState({ opacity: 0.16 }));
+      doc.setFillColor(0, 87, 168);
+      drawPolygon(doc, salesPts, 'F');
+      doc.setGState(new GState({ opacity: 1 }));
+      doc.setDrawColor(0, 87, 168);
+      doc.setLineWidth(0.6);
+      drawPolygon(doc, salesPts, 'S');
+
+      // Profit area polygon
+      doc.setGState(new GState({ opacity: 0.28 }));
+      doc.setFillColor(0, 168, 63);
+      drawPolygon(doc, profitPts, 'F');
+      doc.setGState(new GState({ opacity: 1 }));
+      doc.setDrawColor(0, 168, 63);
+      doc.setLineWidth(0.6);
+      drawPolygon(doc, profitPts, 'S');
+
+      // Vertex dots
+      radarAxes.forEach((a, i) => {
+        const ps = ptFor(i, a.revenue);
+        const pp = ptFor(i, Math.max(0, a.grossProfit));
+        doc.setFillColor(0, 87, 168);
+        doc.circle(ps.x, ps.y, 0.9, 'F');
+        doc.setFillColor(0, 168, 63);
+        doc.circle(pp.x, pp.y, 1.0, 'F');
+      });
+    } else if (heroChartType === 'pie') {
+      const positive: Array<{
+        label: string;
+        revenue: number;
+        grossProfit: number;
+        grossMarginPct: number;
+        val: number;
+      }> = heroSubs
+        .map((s) => ({
+          label: String(s.subCategory),
+          revenue: s.revenue,
+          grossProfit: s.grossProfit,
+          grossMarginPct: s.grossMarginPct,
+          val: Math.max(0, heroMetricFocus === 'profit' ? s.grossProfit : s.revenue),
+        }))
+        .filter((x) => x.val > 0);
+      const topSlices = positive.slice(0, 7);
+      const restSlices = positive.slice(7);
+      if (restSlices.length > 0) {
+        const restRev = round2(restSlices.reduce((a, r) => a + r.revenue, 0));
+        const restProf = round2(restSlices.reduce((a, r) => a + r.grossProfit, 0));
+        const restVal = round2(restSlices.reduce((a, r) => a + r.val, 0));
+        topSlices.push({
+          label: `Other (${restSlices.length})`,
+          revenue: restRev,
+          grossProfit: restProf,
+          grossMarginPct: restRev > 0 ? round2((restProf / restRev) * 100) : 0,
+          val: restVal,
+        });
+      }
+
+      const sumVal = topSlices.reduce((a, s) => a + s.val, 0);
+      const pieCx = margin + (isA3 ? 44 : 36);
+      const pieCy = y + heroBoxH / 2;
+      const rOuter = isA3 ? 28 : 23;
+      const rInner = isA3 ? 16 : 13;
+
+      if (sumVal > 0) {
+        let angleCursor = 0;
+        topSlices.forEach((sl, idx) => {
+          const sweep = (sl.val / sumVal) * 360;
+          const rgb = SLICE_PALETTE_RGB[idx % SLICE_PALETTE_RGB.length];
+          drawDonutSlice(doc, pieCx, pieCy, rOuter, rInner, angleCursor, angleCursor + sweep, rgb);
+          angleCursor += sweep;
+        });
+
+        doc.setFillColor(255, 255, 255);
+        doc.circle(pieCx, pieCy, rInner - 0.5, 'F');
+        doc.setTextColor(85, 102, 120);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(6.2);
+        doc.text(heroMetricFocus === 'profit' ? 'TOTAL PROFIT' : 'TOTAL SALES', pieCx, pieCy - 2.2, {
+          align: 'center',
+        });
+        doc.setTextColor(18, 35, 58);
+        doc.setFontSize(isA3 ? 8.5 : 7.5);
+        doc.text(`${currency} ${fmtMoney(sumVal)}`, pieCx, pieCy + 2.4, { align: 'center' });
+
+        // Legend beside donut
+        const legX = margin + (isA3 ? 82 : 67);
+        const legW = chartBoxW - (legX - margin) - 5;
+        let ly = y + 8;
+        topSlices.forEach((sl, idx) => {
+          const rgb = SLICE_PALETTE_RGB[idx % SLICE_PALETTE_RGB.length];
+          doc.setFillColor(rgb[0], rgb[1], rgb[2]);
+          doc.rect(legX, ly - 2.4, 2.6, 2.6, 'F');
+          doc.setTextColor(18, 35, 58);
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(isA3 ? 7.6 : 6.8);
+          const lbl = sl.label.length > 22 ? `${sl.label.slice(0, 20)}..` : sl.label;
+          doc.text(lbl, legX + 4.2, ly - 0.2);
+
+          const share = sumVal > 0 ? (sl.val / sumVal) * 100 : 0;
+          doc.setFont('helvetica', 'normal');
+          doc.text(
+            `${currency} ${fmtMoney(sl.val)} (${share.toFixed(1)}% Â· ${sl.grossMarginPct.toFixed(0)}%m)`,
+            legX + legW,
+            ly - 0.2,
+            { align: 'right' },
+          );
+          ly += isA3 ? 9.2 : 7.5;
+        });
+      } else {
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(8.5);
+        doc.setTextColor(85, 102, 120);
+        doc.text('No positive values for Pie/Donut slices.', margin + 8, y + 14);
+      }
+    } else {
+      // Horizontal Bar Chart
+      const chartSubs = heroSubs.slice(0, isA3 ? 12 : 10);
+      const labelColW = isA3 ? 44 : 38;
+      const valColW = isA3 ? 48 : 42;
+      const barPlotX = margin + labelColW + 3;
+      const barPlotW = chartBoxW - labelColW - valColW - 6;
+      const rowStep = (heroBoxH - 7) / Math.max(1, chartSubs.length);
+      const maxBarVal = Math.max(
+        1,
+        ...chartSubs.map((s) => Math.max(s.revenue, Math.abs(s.grossProfit))),
+      );
+
+      [0.25, 0.5, 0.75, 1].forEach((pct) => {
+        const gx = barPlotX + barPlotW * pct;
+        doc.setDrawColor(232, 238, 245);
+        doc.setLineWidth(0.2);
+        doc.line(gx, y + 2, gx, y + heroBoxH - 4);
+      });
+
+      chartSubs.forEach((sc, idx) => {
+        const ry = y + 3.5 + idx * rowStep;
+        doc.setTextColor(21, 37, 58);
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(isA3 ? 7.6 : 6.7);
+        const lbl = sc.subCategory.length > 20 ? `${sc.subCategory.slice(0, 18)}..` : sc.subCategory;
+        doc.text(lbl, margin + labelColW, ry + 3.2, { align: 'right' });
+
+        const revW = sc.revenue > 0 ? Math.max(1, (sc.revenue / maxBarVal) * barPlotW) : 0;
+        const profW =
+          Math.abs(sc.grossProfit) > 0
+            ? Math.max(1, (Math.abs(sc.grossProfit) / maxBarVal) * barPlotW)
+            : 0;
+
+        doc.setFillColor(0, 87, 168);
+        doc.rect(barPlotX, ry + 0.5, revW, 2.0, 'F');
+
+        if (sc.grossProfit < 0) doc.setFillColor(220, 38, 38);
+        else doc.setFillColor(0, 168, 63);
+        doc.rect(barPlotX, ry + 2.8, profW, 2.0, 'F');
+
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(isA3 ? 7.2 : 6.3);
+        if (sc.grossProfit < 0) doc.setTextColor(200, 30, 30);
+        else doc.setTextColor(0, 138, 52);
+        doc.text(
+          `${fmtMoney(sc.grossProfit)} (${sc.grossMarginPct.toFixed(0)}%) | ${fmtMoney(sc.revenue)}`,
+          margin + chartBoxW - 2.5,
+          ry + 3.3,
+          { align: 'right' },
+        );
+      });
+    }
+
+    // Right Spotlight Card (mirrors screen right column)
+    const sx = margin + chartBoxW + 6.5;
+    let sy = y + 6;
+    const topProfit = heroSubs.slice().sort((a, b) => b.grossProfit - a.grossProfit)[0];
+    const bestMargin = heroSubs
+      .filter((s) => s.revenue > 0)
+      .slice()
+      .sort((a, b) => b.grossMarginPct - a.grossMarginPct)[0];
+    const drinkGrp = categoryGroups.find((g) => g.group === 'Drink');
+    const foodGrp = categoryGroups.find((g) => g.group === 'Food & Snacks');
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.6);
+    doc.setTextColor(85, 102, 120);
+    doc.text('#1 PROFIT GENERATOR', sx, sy);
+    sy += 4.2;
+    if (topProfit) {
+      doc.setFontSize(isA3 ? 9.5 : 8.5);
+      doc.setTextColor(18, 35, 58);
+      doc.text(topProfit.subCategory, sx, sy, { maxWidth: spotlightW - 6 });
+      sy += 4.2;
+      doc.setTextColor(0, 153, 58);
+      doc.text(`${currency} ${fmtMoney(topProfit.grossProfit)} (${topProfit.grossMarginPct.toFixed(1)}%)`, sx, sy);
+      sy += 3.8;
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(6.8);
+      doc.setTextColor(85, 102, 120);
+      doc.text(`${topProfit.unitsSold} units Â· Sales ${currency} ${fmtMoney(topProfit.revenue)}`, sx, sy);
+    }
+
+    sy += 6;
+    doc.setDrawColor(214, 222, 228);
+    doc.line(sx, sy, sx + spotlightW - 6, sy);
+    sy += 4.5;
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.6);
+    doc.setTextColor(85, 102, 120);
+    doc.text('HIGHEST MARGIN EFFICIENCY', sx, sy);
+    sy += 4;
+    if (bestMargin) {
+      doc.setFontSize(isA3 ? 8.5 : 7.8);
+      doc.setTextColor(18, 35, 58);
+      doc.text(bestMargin.subCategory, sx, sy, { maxWidth: spotlightW - 6 });
+      sy += 4;
+      doc.setTextColor(0, 87, 168);
+      doc.text(`${bestMargin.grossMarginPct.toFixed(1)}% margin`, sx, sy);
+    }
+
+    sy += 6;
+    doc.setDrawColor(214, 222, 228);
+    doc.line(sx, sy, sx + spotlightW - 6, sy);
+    sy += 4.5;
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.6);
+    doc.setTextColor(85, 102, 120);
+    doc.text('DRINK VS FOOD PROFIT SPLIT', sx, sy);
+    sy += 4.2;
+    const dProf = drinkGrp?.grossProfit || 0;
+    const fProf = foodGrp?.grossProfit || 0;
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.2);
+    doc.setTextColor(0, 87, 168);
+    doc.text(`Drink: ${currency} ${fmtMoney(dProf)} (${(drinkGrp?.grossMarginPct || 0).toFixed(1)}%)`, sx, sy);
+    sy += 4;
+    doc.setTextColor(0, 153, 58);
+    doc.text(`Food & Snacks: ${currency} ${fmtMoney(fProf)} (${(foodGrp?.grossMarginPct || 0).toFixed(1)}%)`, sx, sy);
+
+    y += heroBoxH + 5;
+  } else {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.5);
+    doc.setTextColor(85, 102, 120);
+    doc.text('No vending category sales recorded in this period.', margin, y + 5);
+    y += 10;
+  }
+
+  // --- Drink vs Food & Snacks Group Summary + Sub-Categories Table ---
+  autoTable(doc, {
+    startY: y,
+    margin: { left: margin, right: margin },
+    styles: { fontSize: baseFont, cellPadding: 1.7, lineColor: [214, 222, 228], lineWidth: 0.1 },
+    headStyles: { fillColor: [0, 59, 117], textColor: 255, fontStyle: 'bold' },
+    alternateRowStyles: { fillColor: [246, 249, 253] },
+    head: [[
+      'Group',
+      `Sub-Category${analyticsGroupFilter !== 'all' ? ` (${analyticsGroupFilter})` : ''}`,
+      'SKUs',
+      'Units',
+      'Avg Price',
+      `Revenue (${currency})`,
+      'Share %',
+      `COGS (${currency})`,
+      `Gross Profit (${currency})`,
+      'Margin %',
+    ]],
+    body: [
+      ...categoryGroups
+        .filter((g) => (g.unitsSold > 0 || g.revenue > 0) && (analyticsGroupFilter === 'all' || g.group === analyticsGroupFilter))
+        .map((g) => [
+          g.group,
+          'GROUP TOTAL',
+          String(g.skuCount),
+          String(g.unitsSold),
+          g.unitsSold > 0 ? fmtMoney(g.revenue / g.unitsSold) : '0.00',
+          fmtMoney(g.revenue),
+          `${g.revenueSharePct.toFixed(1)}%`,
+          fmtMoney(g.cogs),
+          fmtMoney(g.grossProfit),
+          `${g.grossMarginPct.toFixed(1)}%`,
+        ]),
+      ...activeSubCategories.map((sc) => [
+        sc.group,
+        sc.subCategory,
+        String(sc.skuCount),
+        String(sc.unitsSold),
+        fmtMoney(sc.avgPrice),
+        fmtMoney(sc.revenue),
+        `${sc.revenueSharePct.toFixed(1)}%`,
+        fmtMoney(sc.cogs),
+        fmtMoney(sc.grossProfit),
+        `${sc.grossMarginPct.toFixed(1)}%`,
+      ]),
+    ],
+    columnStyles: {
+      2: { halign: 'right' },
+      3: { halign: 'right' },
+      4: { halign: 'right' },
+      5: { halign: 'right' },
+      6: { halign: 'right' },
+      7: { halign: 'right' },
+      8: { halign: 'right' },
+      9: { halign: 'right' },
+    },
+    didParseCell(hookData) {
+      if (
+        hookData.section === 'body' &&
+        hookData.row.raw &&
+        Array.isArray(hookData.row.raw) &&
+        hookData.row.raw[1] === 'GROUP TOTAL'
+      ) {
+        hookData.cell.styles.fontStyle = 'bold';
+        hookData.cell.styles.fillColor = [230, 242, 255];
+        hookData.cell.styles.textColor = [0, 59, 117];
+      }
+    },
+  });
+
+  // --- Page 2: Machine Performance, Active Sales Timing Chart & Monthly Summary ---
+  doc.addPage(formatUsed, 'landscape');
+  let y2 = 14;
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(isA3 ? 11 : 10);
+  doc.setTextColor(18, 35, 58);
+  doc.text('Machine Performance & Health', margin, y2);
+
+  autoTable(doc, {
+    startY: y2 + 2.5,
+    margin: { left: margin, right: margin },
+    styles: { fontSize: baseFont, cellPadding: 1.7, lineColor: [214, 222, 228], lineWidth: 0.1 },
+    headStyles: { fillColor: [0, 59, 117], textColor: 255, fontStyle: 'bold' },
+    alternateRowStyles: { fillColor: [246, 249, 253] },
+    head: [[
+      'Machine',
+      'Valid Orders',
+      'Failed',
+      'Success %',
+      'Units',
+      `Revenue (${currency})`,
+      'Share %',
+      'Daily Avg',
+      'Cashless %',
+      'Gross Profit',
+      'Margin %',
+    ]],
+    body: machines.map((m) => [
+      m.machine,
+      String(m.validOrders),
+      String(m.failedOrders),
+      `${m.successRatePct.toFixed(1)}%`,
+      String(m.unitsSold),
+      fmtMoney(m.revenue),
+      `${m.revenueSharePct.toFixed(1)}%`,
+      fmtMoney(m.dailyAvgRevenue),
+      `${m.cashlessPct.toFixed(0)}%`,
+      fmtMoney(m.grossProfit),
+      `${m.grossMarginPct.toFixed(1)}%`,
+    ]),
+    columnStyles: {
+      1: { halign: 'right' },
+      2: { halign: 'right' },
+      3: { halign: 'right' },
+      4: { halign: 'right' },
+      5: { halign: 'right' },
+      6: { halign: 'right' },
+      7: { halign: 'right' },
+      8: { halign: 'right' },
+      9: { halign: 'right' },
+      10: { halign: 'right' },
+    },
+  });
+
+  y2 = getLastTableY(doc, y2 + 20) + 6;
+
+  // Render active Sales Timing Chart (By Hour OR By Weekday) matching toggle
+  const timeSeries = timeChartMode === 'hour' ? hourly : weekday;
+  if (timeSeries.length > 0) {
+    if (y2 > pageH - 55) {
+      doc.addPage(formatUsed, 'landscape');
+      y2 = 14;
+    }
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(isA3 ? 11 : 10);
+    doc.setTextColor(18, 35, 58);
+    doc.text(
+      `Sales Timing & Restock Window (${timeChartMode === 'hour' ? 'By Hour (00â€“23)' : 'By Day of Week'})`,
+      margin,
+      y2,
+    );
+    y2 += 2.8;
+
+    const chartH = isA3 ? 38 : 30;
+    doc.setDrawColor(214, 222, 228);
+    doc.setFillColor(255, 255, 255);
+    doc.roundedRect(margin, y2, contentW, chartH, 2, 2, 'FD');
+
+    const maxRev = Math.max(1, ...timeSeries.map((t) => t.revenue));
+    const padL = 6;
+    const padR = 6;
+    const padT = 4;
+    const padB = 7;
+    const plotW = contentW - padL - padR;
+    const plotH = chartH - padT - padB;
+    const slotW = plotW / timeSeries.length;
+    const barW = Math.max(2.5, Math.min(14, slotW - 1.5));
+    const peakKey = timeChartMode === 'hour' ? kpis.peakHour?.key : kpis.bestDow?.key;
+
+    doc.setDrawColor(214, 222, 228);
+    doc.line(margin + padL, y2 + chartH - padB, margin + contentW - padR, y2 + chartH - padB);
+
+    timeSeries.forEach((b, idx) => {
+      const bh = b.revenue > 0 ? Math.max(1, (plotH * b.revenue) / maxRev) : 0;
+      const bx = margin + padL + idx * slotW + (slotW - barW) / 2;
+      const by = y2 + chartH - padB - bh;
+      const isPeak = peakKey === b.key && b.revenue > 0;
+      if (isPeak) doc.setFillColor(0, 168, 63);
+      else doc.setFillColor(0, 87, 168);
+      if (bh > 0) doc.rect(bx, by, barW, bh, 'F');
+
+      if (timeChartMode === 'dow' || idx % 2 === 0 || isPeak) {
+        doc.setFont('helvetica', isPeak ? 'bold' : 'normal');
+        doc.setFontSize(6.5);
+        if (isPeak) doc.setTextColor(0, 138, 52);
+        else doc.setTextColor(85, 102, 120);
+        const lbl = timeChartMode === 'hour' ? String(b.key).padStart(2, '0') : b.label;
+        doc.text(lbl, margin + padL + idx * slotW + slotW / 2, y2 + chartH - 2, {
+          align: 'center',
+        });
+      }
+    });
+
+    y2 += chartH + 6;
+  }
+
+  if (y2 > pageH - 42) {
+    doc.addPage(formatUsed, 'landscape');
+    y2 = 14;
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(isA3 ? 11 : 10);
+  doc.setTextColor(18, 35, 58);
+  doc.text('Monthly Financial Summary', margin, y2);
+
+  autoTable(doc, {
+    startY: y2 + 2.5,
+    margin: { left: margin, right: margin },
+    styles: { fontSize: baseFont, cellPadding: 1.7, lineColor: [214, 222, 228], lineWidth: 0.1 },
+    headStyles: { fillColor: [0, 59, 117], textColor: 255, fontStyle: 'bold' },
+    alternateRowStyles: { fillColor: [246, 249, 253] },
+    head: [[
+      'Month',
+      'Receipts',
+      `Purchases (${currency})`,
+      'Units',
+      `Vending Sales (${currency})`,
+      `Bank In (${currency})`,
+      `Bank Out (${currency})`,
+      `Bank Net (${currency})`,
+      `OPEX (${currency})`,
+      `CAPEX (${currency})`,
+      'Net (Sales-Rec-OPEX)',
+    ]],
+    body: monthlySummary.map((m) => {
+      const ex = reportPrefs.monthlyExpenses[m.month];
+      const fallbackOpex = ex
+        ? round2(
+            (ex.rent || 0) +
+              (ex.electricity || 0) +
+              (ex.telemetry || 0) +
+              (ex.restockTransport || 0) +
+              (ex.other || 0),
+          )
+        : 0;
+      const opex = m.opex ?? fallbackOpex;
+      const capex = m.capex ?? 0;
+      return [
+        m.month,
+        String(m.receiptCount),
+        fmtMoney(m.receiptsTotal),
+        String(m.salesUnits),
+        fmtMoney(m.salesTotal),
+        fmtMoney(m.bankCredits),
+        fmtMoney(m.bankDebits),
+        fmtMoney(round2(m.bankCredits - m.bankDebits)),
+        fmtMoney(opex),
+        capex > 0 ? fmtMoney(capex) : 'â€”',
+        fmtMoney(round2(m.salesTotal - m.receiptsTotal - opex)),
+      ];
+    }),
+    columnStyles: {
+      1: { halign: 'right' },
+      2: { halign: 'right' },
+      3: { halign: 'right' },
+      4: { halign: 'right' },
+      5: { halign: 'right' },
+      6: { halign: 'right' },
+      7: { halign: 'right' },
+      8: { halign: 'right' },
+      9: { halign: 'right' },
+      10: { halign: 'right' },
+    },
+  });
+
+  // CAPEX & ROI Summary table (if CAPEX recorded)
+  const capexItems = (reportPrefs.capexItems || []).filter(
+    (c) => machineFilter === 'all' || c.machine === machineFilter,
+  );
+  if (capexItems.length > 0) {
+    let yCap = getLastTableY(doc, y2 + 24) + 6;
+    if (yCap > pageH - 42) {
+      doc.addPage(formatUsed, 'landscape');
+      yCap = 14;
+    }
+    const paybackNote = kpis.roiBreakEvenReached
+      ? 'ROI Break-Even Reached'
+      : kpis.estimatedMonthsToRoi != null
+        ? `Est. Payback: ~${kpis.estimatedMonthsToRoi.toFixed(1)} mo (${kpis.estimatedRoiMonth || ''})`
+        : 'Needs positive monthly net profit';
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(isA3 ? 11 : 10);
+    doc.setTextColor(18, 35, 58);
+    doc.text(
+      `CAPEX & ROI Payback (${kpis.roiRecoveredPct.toFixed(1)}% Recovered Â· ${paybackNote})`,
+      margin,
+      yCap,
+    );
+    autoTable(doc, {
+      startY: yCap + 2.5,
+      margin: { left: margin, right: margin },
+      styles: { fontSize: baseFont, cellPadding: 1.6, lineColor: [214, 222, 228], lineWidth: 0.1 },
+      headStyles: { fillColor: [0, 59, 117], textColor: 255, fontStyle: 'bold' },
+      alternateRowStyles: { fillColor: [246, 249, 253] },
+      head: [['Month', 'Machine', 'Category', 'Description', `Amount (${currency})`, 'Note']],
+      body: capexItems.map((c) => [
+        c.month,
+        c.machine,
+        c.category,
+        c.description,
+        fmtMoney(c.amount),
+        c.note || '',
+      ]),
+      columnStyles: {
+        4: { halign: 'right' },
+      },
+    });
+  }
+
+  // --- Page 3+: Active Drilldown Table (Products / Stockout Risk / Slow Movers) ---
+  const filterBits = [
+    analyticsGroupFilter !== 'all' ? analyticsGroupFilter : '',
+    analyticsSubFilter !== 'all' ? analyticsSubFilter : '',
+    analyticsSearch.trim() ? `Search "${analyticsSearch.trim()}"` : '',
+  ].filter(Boolean);
+  const filterNote = filterBits.length ? ` Â· Filter: ${filterBits.join(' / ')}` : '';
+
+  if (analyticsDrillView === 'products' && activeProducts.length > 0) {
+    doc.addPage(formatUsed, 'landscape');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(isA3 ? 11 : 10);
+    doc.setTextColor(18, 35, 58);
+    doc.text(`Product Profitability Breakdown (${activeProducts.length} Products${filterNote})`, margin, 14);
+
+    autoTable(doc, {
+      startY: 16.5,
+      margin: { left: margin, right: margin },
+      styles: { fontSize: isA3 ? 8 : 7, cellPadding: 1.6, lineColor: [214, 222, 228], lineWidth: 0.1 },
+      headStyles: { fillColor: [0, 59, 117], textColor: 255, fontStyle: 'bold' },
+      alternateRowStyles: { fillColor: [246, 249, 253] },
+      head: [[
+        'Product',
+        'Group',
+        'Sub-Category',
+        'Units',
+        'Price',
+        `Revenue (${currency})`,
+        'Unit Cost',
+        `COGS (${currency})`,
+        `Profit (${currency})`,
+        'Margin %',
+        'In Stock',
+        'Days Left',
+      ]],
+      body: activeProducts.map((p) => [
+        p.product,
+        p.group,
+        p.subCategory,
+        String(p.unitsSold),
+        fmtMoney(p.avgPrice),
+        fmtMoney(p.revenue),
+        p.unitCost != null ? fmtMoney(p.unitCost) : 'â€”',
+        fmtMoney(p.cogs),
+        fmtMoney(p.grossProfit),
+        p.grossMarginPct != null ? `${p.grossMarginPct.toFixed(1)}%` : 'â€”',
+        p.inStock != null ? String(p.inStock) : 'â€”',
+        p.daysRemaining != null ? `${p.daysRemaining.toFixed(1)}d` : p.stockRisk,
+      ]),
+      columnStyles: {
+        3: { halign: 'right' },
+        4: { halign: 'right' },
+        5: { halign: 'right' },
+        6: { halign: 'right' },
+        7: { halign: 'right' },
+        8: { halign: 'right' },
+        9: { halign: 'right' },
+        10: { halign: 'right' },
+        11: { halign: 'right' },
+      },
+    });
+  } else if (analyticsDrillView === 'slow_movers' && slowMovers.length > 0) {
+    doc.addPage(formatUsed, 'landscape');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(isA3 ? 11 : 10);
+    doc.setTextColor(18, 35, 58);
+    doc.text(`Slow Movers (${slowMovers.length} SKUs)`, margin, 14);
+
+    autoTable(doc, {
+      startY: 16.5,
+      margin: { left: margin, right: margin },
+      styles: { fontSize: baseFont, cellPadding: 1.6, lineColor: [214, 222, 228], lineWidth: 0.1 },
+      headStyles: { fillColor: [0, 59, 117], textColor: 255, fontStyle: 'bold' },
+      alternateRowStyles: { fillColor: [246, 249, 253] },
+      head: [['SKU', 'Size', 'Category', 'Bought', 'In Stock', 'Daily Velocity', `Tied Capital (${currency})`]],
+      body: slowMovers.map((s) => [
+        s.productName,
+        s.sizeLabel,
+        `${s.group} Â· ${s.subCategory}`,
+        String(s.bought),
+        String(s.inStock),
+        `${s.dailyVelocity.toFixed(2)}/d`,
+        s.stockValue != null ? fmtMoney(s.stockValue) : 'â€”',
+      ]),
+      columnStyles: {
+        3: { halign: 'right' },
+        4: { halign: 'right' },
+        5: { halign: 'right' },
+        6: { halign: 'right' },
+      },
+    });
+  }
+
+  if (stockAlerts.length > 0 && (analyticsDrillView === 'stock_risk' || analyticsDrillView === 'products')) {
+    const curY = getLastTableY(doc, 14) + 8;
+    const needsNewPage = analyticsDrillView === 'stock_risk' || curY > pageH - 42;
+    if (needsNewPage) {
+      doc.addPage(formatUsed, 'landscape');
+    }
+    const alertStartY = needsNewPage ? 14 : curY;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(isA3 ? 11 : 10);
+    doc.setTextColor(18, 35, 58);
+    doc.text(`Stockout Risk Alerts (${stockAlerts.length} SKUs)`, margin, alertStartY);
+
+    autoTable(doc, {
+      startY: alertStartY + 2.5,
+      margin: { left: margin, right: margin },
+      styles: { fontSize: baseFont, cellPadding: 1.6, lineColor: [214, 222, 220], lineWidth: 0.1 },
+      headStyles: { fillColor: [138, 90, 0], textColor: 255, fontStyle: 'bold' },
+      head: [['SKU', 'Size', 'Category', 'In Stock', 'Daily Velocity', 'Days Left', 'Status']],
+      body: stockAlerts.map((s) => [
+        s.productName,
+        s.sizeLabel,
+        `${s.group} Â· ${s.subCategory}`,
+        String(s.inStock),
+        `${s.dailyVelocity.toFixed(2)}/d`,
+        s.daysRemaining != null ? `${s.daysRemaining.toFixed(1)}d` : 'â€”',
+        s.risk.toUpperCase(),
+      ]),
+      columnStyles: {
+        3: { halign: 'right' },
+        4: { halign: 'right' },
+        5: { halign: 'right' },
+      },
+    });
+  }
+
+  // --- Active Bottom Detail Tab (Receipts / Bank / Sales / Saved Archives) ---
+  if (viewState) {
+    const addDetailSection = (
+      title: string,
+      head: string[],
+      body: string[][],
+      rightCols: number[],
+    ) => {
+      if (!body.length) return;
+      doc.addPage(formatUsed, 'landscape');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(isA3 ? 11 : 10);
+      doc.setTextColor(18, 35, 58);
+      doc.text(title, margin, 14);
+      const columnStyles: Record<number, { halign: 'right' }> = {};
+      rightCols.forEach((c) => {
+        columnStyles[c] = { halign: 'right' };
+      });
+      autoTable(doc, {
+        startY: 16.5,
+        margin: { left: margin, right: margin },
+        styles: { fontSize: isA3 ? 7.8 : 6.9, cellPadding: 1.5, lineColor: [214, 222, 228], lineWidth: 0.1 },
+        headStyles: { fillColor: [0, 59, 117], textColor: 255, fontStyle: 'bold' },
+        alternateRowStyles: { fillColor: [246, 249, 253] },
+        head: [head],
+        body,
+        columnStyles,
+      });
+    };
+
+    if (detailView === 'receipts') {
+      const rows = viewState.detailReceipts.slice(0, 300);
+      addDetailSection(
+        `Supplier Receipts Detail (${viewState.detailReceipts.length}${viewState.detailReceipts.length > 300 ? ', showing first 300' : ''})`,
+        ['Date', 'Batch', 'Supplier', 'Receipt No', 'Source File', `Total (${currency})`],
+        rows.map((r) => [
+          r.date || 'â€”',
+          r.batch,
+          r.supplier,
+          r.receiptNo || 'â€”',
+          r.name,
+          fmtMoney(r.total),
+        ]),
+        [5],
+      );
+    } else if (detailView === 'bank') {
+      const rows = viewState.detailBank.slice(0, 300);
+      addDetailSection(
+        `Bank Transactions Detail (${viewState.detailBank.length}${viewState.detailBank.length > 300 ? ', showing first 300' : ''})`,
+        ['Date', 'Batch', 'Category', 'Description', `Debit (${currency})`, `Credit (${currency})`, `Balance (${currency})`],
+        rows.map((b) => [
+          b.dateIso || 'â€”',
+          b.batch,
+          b.category || 'â€”',
+          b.description || b.statement,
+          b.debit ? fmtMoney(b.debit) : '',
+          b.credit ? fmtMoney(b.credit) : '',
+          fmtMoney(b.balance),
+        ]),
+        [4, 5, 6],
+      );
+    } else if (detailView === 'sales') {
+      const rows = viewState.detailSales.slice(0, 300);
+      addDetailSection(
+        `Vending Sales Detail (${viewState.detailSales.length}${viewState.detailSales.length > 300 ? ', showing first 300' : ''})`,
+        ['Date', 'Batch', 'Machine', 'Product', 'Qty', `Sales (${currency})`, 'Payment', 'Status'],
+        rows.map((s) => [
+          s.dateIso || 'â€”',
+          s.batch,
+          s.machine,
+          s.product,
+          String(s.qty),
+          fmtMoney(s.sales),
+          s.payment,
+          s.refunded ? 'Refunded' : s.status || 'OK',
+        ]),
+        [4, 5],
+      );
+    } else if (detailView === 'batches') {
+      addDetailSection(
+        `Saved Cloud Archives (${viewState.detailArchives.length})`,
+        ['Label', 'Period', 'Receipts', 'Statements', 'Sales', 'Archived By', 'Archived At'],
+        viewState.detailArchives.map((a) => [
+          a.label,
+          a.periodStart && a.periodEnd ? `${a.periodStart} -> ${a.periodEnd}` : 'â€”',
+          String(a.receiptsCount),
+          String(a.statementsCount),
+          String(a.salesCount),
+          a.archivedByEmail,
+          a.archivedAt.slice(0, 16).replace('T', ' '),
+        ]),
+        [2, 3, 4],
+      );
+    }
+  }
+
+  // --- Footer Page Numbers on Every Page ---
+  const totalPages = doc.getNumberOfPages();
+  for (let p = 1; p <= totalPages; p++) {
+    doc.setPage(p);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.5);
+    doc.setTextColor(85, 102, 120);
+    doc.text(
+      `${reportTitle} Â· ${formatUsed.toUpperCase()} Landscape (Selected View)`,
+      margin,
+      pageH - 5,
+    );
+    doc.text(`Page ${p} of ${totalPages}`, pageW - margin, pageH - 5, { align: 'right' });
+  }
+
+  const safeStamp =
+    (reportStamp || periodLabel).replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') ||
+    'report';
+  const filename = `Komas-Putra_Report_${safeStamp}_${formatUsed.toUpperCase()}-Landscape.pdf`;
+  const pdfBlob = doc.output('blob');
+  triggerDownload(filename, pdfBlob);
+
+  return { filename, formatUsed };
+}
+
+/**
+ * 1:1 Full-Page Visual Screen Capture PDF:
+ * Captures the actual rendered Report page blocks (with active Radar/Pie/Bar,
+ * active tabs, expanded scrollable tables, and Komas Putra colors) into crisp
+ * Landscape A4 or A3 PDF pages.
+ */
+export async function buildScreenCaptureReportPdf(params: {
+  reportEl: HTMLElement;
+  pageMode: PdfPageMode;
+  reportTitle: string;
+  reportStamp: string;
+  periodLabel: string;
+  analytics: ReportVendingAnalytics;
+  monthlyCount: number;
+}): Promise<{
+  filename: string;
+  formatUsed: 'a4' | 'a3';
+}> {
+  const { reportEl, pageMode, reportTitle, reportStamp, periodLabel, analytics, monthlyCount } =
+    params;
+
+  const formatUsed = resolvePdfPageFormat(pageMode, analytics, monthlyCount);
+  const doc = new jsPDF({
+    orientation: 'landscape',
+    unit: 'mm',
+    format: formatUsed,
+  });
+
+  const pageW = doc.internal.pageSize.getWidth();
+  const pageH = doc.internal.pageSize.getHeight();
+  const margin = 8;
+  const footerReserve = 7;
+  const contentW = pageW - margin * 2;
+  const usablePageH = pageH - margin - margin - footerReserve;
+
+  const prevWidth = reportEl.style.width;
+  const prevMinWidth = reportEl.style.minWidth;
+
+  reportEl.classList.add('pdf-capture-active');
+  if (reportEl.clientWidth < 1040) {
+    reportEl.style.width = '1120px';
+    reportEl.style.minWidth = '1120px';
+  }
+
+  try {
+    // Allow browser to un-scroll tables and hide admin toolbars before capturing
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    );
+
+    const cs = getComputedStyle(reportEl);
+    const varNames = [
+      '--bg',
+      '--panel',
+      '--ink',
+      '--muted',
+      '--line',
+      '--accent',
+      '--accent2',
+      '--accent-ink',
+      '--ok',
+      '--okbg',
+      '--bad',
+      '--badbg',
+      '--warn',
+      '--warnbg',
+      '--field',
+    ];
+    const resolvedVars: Record<string, string> = {};
+    varNames.forEach((vn) => {
+      const val = cs.getPropertyValue(vn).trim();
+      if (val) resolvedVars[vn] = val;
+    });
+    const bgColor = resolvedVars['--bg'] || '#eef2f1';
+    const inkColor = resolvedVars['--ink'] || '#15252a';
+
+    const blocks = Array.from(reportEl.querySelectorAll<HTMLElement>('[data-pdf-block]')).filter(
+      (el) => el.offsetWidth > 0 && el.offsetHeight > 0,
+    );
+
+    let curY = margin;
+    let pageHasContent = false;
+
+    for (const block of blocks) {
+      const isHeader = block.dataset.pdfBlock === 'report-header';
+      const canvas = await toCanvas(block, {
+        pixelRatio: 2,
+        backgroundColor: isHeader ? '#0057a8' : bgColor,
+        skipFonts: true,
+        style: {
+          ...resolvedVars,
+          color: isHeader ? '#ffffff' : inkColor,
+          margin: '0',
+        },
+      });
+
+      if (!canvas.width || !canvas.height) continue;
+
+      const drawW = contentW;
+      const drawH = (canvas.height * drawW) / canvas.width;
+
+      if (drawH <= usablePageH) {
+        if (pageHasContent && curY + drawH > pageH - margin - footerReserve) {
+          doc.addPage(formatUsed, 'landscape');
+          curY = margin;
+          pageHasContent = false;
+        }
+        doc.addImage(
+          canvas.toDataURL('image/png'),
+          'PNG',
+          margin,
+          curY,
+          drawW,
+          drawH,
+          undefined,
+          'FAST',
+        );
+        curY += drawH + 3.5;
+        pageHasContent = true;
+      } else {
+        if (pageHasContent) {
+          doc.addPage(formatUsed, 'landscape');
+          curY = margin;
+          pageHasContent = false;
+        }
+        const pxPerMm = canvas.width / drawW;
+        const maxSlicePx = Math.max(200, Math.floor(usablePageH * pxPerMm));
+        let offsetPx = 0;
+        while (offsetPx < canvas.height) {
+          const takePx = Math.min(maxSlicePx, canvas.height - offsetPx);
+          const sliceCanvas = document.createElement('canvas');
+          sliceCanvas.width = canvas.width;
+          sliceCanvas.height = takePx;
+          const sCtx = sliceCanvas.getContext('2d');
+          if (sCtx) {
+            sCtx.drawImage(
+              canvas,
+              0,
+              offsetPx,
+              canvas.width,
+              takePx,
+              0,
+              0,
+              canvas.width,
+              takePx,
+            );
+            const sliceH = takePx / pxPerMm;
+            doc.addImage(
+              sliceCanvas.toDataURL('image/png'),
+              'PNG',
+              margin,
+              curY,
+              drawW,
+              sliceH,
+              undefined,
+              'FAST',
+            );
+            offsetPx += takePx;
+            if (offsetPx < canvas.height) {
+              doc.addPage(formatUsed, 'landscape');
+              curY = margin;
+              pageHasContent = false;
+            } else {
+              curY += sliceH + 3.5;
+              pageHasContent = true;
+            }
+          } else {
+            break;
+          }
+        }
+      }
+    }
+
+    const totalPages = doc.getNumberOfPages();
+    for (let p = 1; p <= totalPages; p++) {
+      doc.setPage(p);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7.5);
+      doc.setTextColor(85, 102, 120);
+      doc.text(
+        `${reportTitle} Â· 1:1 Page Capture (${formatUsed.toUpperCase()} Landscape)`,
+        margin,
+        pageH - 4,
+      );
+      doc.text(`Page ${p} of ${totalPages}`, pageW - margin, pageH - 4, { align: 'right' });
+    }
+
+    const safeStamp =
+      (reportStamp || periodLabel).replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') ||
+      'report';
+    const filename = `Komas-Putra_Report_${safeStamp}_${formatUsed.toUpperCase()}-Screen.pdf`;
+    triggerDownload(filename, doc.output('blob'));
+    return { filename, formatUsed };
+  } finally {
+    reportEl.classList.remove('pdf-capture-active');
+    reportEl.style.width = prevWidth;
+    reportEl.style.minWidth = prevMinWidth;
+  }
+}
+
+===== FILE: src/services/runtimeMode.ts =====
+import { lsGet, lsSet } from './storage';
+
+export type BackendMode = 'firebase' | 'local';
+
+export interface RuntimeInfo {
+  defaultMode: BackendMode;
+  standaloneForced: boolean;
+  localAvailable: boolean;
+  localInitialized: boolean;
+  localDbPath: string;
+  aiConfigured: boolean;
+}
+
+const MODE_PREF_KEY = 'oh_backend_mode_v1';
+
+let currentMode: BackendMode = 'firebase';
+// Session token is kept strictly in JS memory (never localStorage or sessionStorage).
+let localAuthToken: string | null = null;
+let onUnauthorizedCb: (() => void) | null = null;
+
+export function getBackendMode(): BackendMode {
+  return currentMode;
+}
+
+export function isLocalMode(): boolean {
+  return currentMode === 'local';
+}
+
+export function setBackendMode(mode: BackendMode, persistPref = true): void {
+  currentMode = mode;
+  if (mode !== 'local') {
+    localAuthToken = null;
+  }
+  if (persistPref) {
+    lsSet(MODE_PREF_KEY, mode);
+  }
+}
+
+export function getSavedModePreference(): BackendMode | null {
+  const raw = lsGet(MODE_PREF_KEY);
+  return raw === 'local' || raw === 'firebase' ? raw : null;
+}
+
+export function getLocalAuthToken(): string | null {
+  return localAuthToken;
+}
+
+export function setLocalAuthToken(token: string | null): void {
+  localAuthToken = token && token.trim() ? token.trim() : null;
+}
+
+export function setOnLocalUnauthorized(cb: (() => void) | null): void {
+  onUnauthorizedCb = cb;
+}
+
+export async function localFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers || {});
+  if (localAuthToken) {
+    headers.set('Authorization', `Bearer ${localAuthToken}`);
+  }
+  if (init.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const res = await fetch(url, {
+    ...init,
+    headers,
+  });
+
+  const text = await res.text();
+  let parsed: Record<string, unknown> = {};
+  if (text) {
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      parsed = {};
+    }
+  }
+
+  if (!res.ok) {
+    if (res.status === 401 && localAuthToken) {
+      localAuthToken = null;
+      onUnauthorizedCb?.();
+    }
+    const msg =
+      typeof parsed.error === 'string' && parsed.error.trim()
+        ? parsed.error
+        : `Request failed (${res.status})`;
+    throw new Error(msg);
+  }
+
+  return parsed as T;
+}
+
+===== FILE: src/services/stockCore.ts =====
+import type {
+  CatalogProduct,
+  PurchaseLine,
+  ReceiptItem,
+  ReceiptItemBreakdown,
+  ReceiptRecord,
+  VendingSaleRow,
+  VendingStockEdit,
+  VendingWorkspaceData,
+} from '../types/app.ts';
+
+export type StockStatus = 'in_stock' | 'low' | 'sold_out' | 'oversold';
+
+export interface StockPurchaseDetail {
+  rawKey: string;
+  rawName: string;
+  dateIso: string;
+  supplier: string;
+  receiptNo: string;
+  source: string;
+  code: string;
+  brand: string;
+  desc: string;
+  qty: number | null;
+  pack: number | null;
+  units: number;
+  unitCost: number | null;
+  amount: number | null;
+  receiptId?: number;
+  receiptItemIdx?: number;
+  catalogProductId?: number | null;
+  explicitProduct?: string;
+  explicitVariant?: string;
+  explicitSize?: string;
+  parentRawName?: string;
+  isBreakdown?: boolean;
+}
+
+export interface MachineSaleSplit {
+  machine: string;
+  units: number;
+  sales: number;
+}
+
+export interface StockSaleLink {
+  productClean: string;
+  unitsSold: number;
+  salesTotal: number;
+  matchSource: 'confirmed' | 'vending_map' | 'auto';
+  machineBreakdown: MachineSaleSplit[];
+}
+
+export interface StockSkuRow {
+  skuKey: string;
+  catalogProductId?: number | null;
+  productKey: string;
+  sizeKey: string;
+  productName: string;
+  sizeLabel: string;
+  brands: string[];
+  codes: string[];
+  suppliers: string[];
+  rawNormKeys: string[];
+  opening: number;
+  adjustment: number;
+  adjustNote: string;
+  bought: number;
+  available: number;
+  sold: number;
+  oldStockSold: number;
+  inStock: number;
+  counted: number | '';
+  diff: number | '';
+  avgUnitCost: number | null;
+  stockValue: number | null;
+  totalPurchaseAmount: number;
+  purchaseCount: number;
+  isManualOnly: boolean;
+  status: StockStatus;
+  purchaseLines: StockPurchaseDetail[];
+  salesLinks: StockSaleLink[];
+  machineBreakdown: MachineSaleSplit[];
+}
+
+export interface SaleReconcileRow {
+  productClean: string;
+  sampleRaw: string;
+  unitsSold: number;
+  salesAmount: number;
+  lastSaleDate: string;
+  matchedSkuKey: string;
+  matchedSkuLabel: string;
+  matchSource: 'confirmed' | 'vending_map' | 'auto' | 'ignored' | 'unmatched';
+  skuInStock: number | null;
+  machineBreakdown: MachineSaleSplit[];
+}
+
+export interface StockReconciliationResult {
+  skus: StockSkuRow[];
+  saleMatches: SaleReconcileRow[];
+  totals: {
+    uniqueSkus: number;
+    purchaseLineCount: number;
+    totalPurchasedUnits: number;
+    totalOpeningUnits: number;
+    totalAdjustmentUnits: number;
+    totalSoldUnits: number;
+    totalOldStockSold: number;
+    unmatchedSoldUnits: number;
+    totalInStockUnits: number;
+    totalStockValue: number;
+    soldOutCount: number;
+    lowStockCount: number;
+    oversoldCount: number;
+    unmatchedSaleProducts: number;
+  };
+}
+
+export const SKU_MAP_PREFIX = '__sku__:';
+export const RAW_OVERRIDE_PREFIX = '__raw__:';
+export const IGNORE_SKU_VALUE = '__IGNORE__';
+export const CAT_MAP_PREFIX = '__cat__:';
+export const CAT_SKU_PREFIX = 'cat:';
+const OLD_STOCK_MARKER = '__OLD_STOCK__';
+
+const UNIT_WEIGHT_OR_VOL_RE = /(\d+(?:\.\d+)?)\s*(ML|L|KG|GM|G|OZ)\b/gi;
+
+const round2 = (n: number): number => Math.round(n * 100) / 100;
+
+function normKey(name: string): string {
+  return String(name || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, ' ')
+    .trim();
+}
+
+function isFailedSale(r: VendingSaleRow): boolean {
+  return /fail|error|cancel|refund|unsuccess|not\s*dispens/i.test(r.status);
+}
+
+const hasItem = (i: ReceiptItem): boolean =>
+  !!(i.name || i.qty != null || i.unit != null || i.amount != null);
+
+const packOK = (i: ReceiptItem): boolean => i.pack != null && i.pack > 0;
+
+const totalUnits = (i: ReceiptItem): number | null =>
+  i.qty != null && packOK(i) && i.pack != null
+    ? Math.round(i.qty * i.pack * 1000) / 1000
+    : null;
+
+export function computeReceiptPaidLineAmounts(
+  receipt: Pick<ReceiptRecord, 'd' | 'items'>,
+): Array<number | null> {
+  const items = Array.isArray(receipt?.items) ? receipt.items : [];
+  const rawAmts = items.map((it) =>
+    it.amount != null
+      ? it.amount
+      : it.unit != null && it.qty != null
+        ? round2(it.qty * it.unit)
+        : null,
+  );
+  const validIndices: number[] = [];
+  items.forEach((it, ix) => {
+    if (hasItem(it)) validIndices.push(ix);
+  });
+  const totalPaid = receipt?.d?.total;
+  if (totalPaid == null || !Number.isFinite(totalPaid) || totalPaid < 0) {
+    return rawAmts;
+  }
+  if (validIndices.length === 1 && rawAmts[validIndices[0]] == null) {
+    const out = [...rawAmts];
+    out[validIndices[0]] = round2(totalPaid);
+    return out;
+  }
+  const allValidHaveAmt =
+    validIndices.length > 0 && validIndices.every((ix) => rawAmts[ix] != null);
+  const sumRaw = round2(validIndices.reduce((acc, ix) => acc + (rawAmts[ix] ?? 0), 0));
+  if (allValidHaveAmt && sumRaw > 0) {
+    const disc = receipt?.d?.discount || 0;
+    const tax = receipt?.d?.tax || 0;
+    const rnd = receipt?.d?.rounding || 0;
+    const expectedTotal = round2(sumRaw - disc + tax + rnd);
+    const hasAdj = disc !== 0 || tax !== 0 || rnd !== 0;
+    if (
+      Math.abs(expectedTotal - totalPaid) <= 0.05 &&
+      (hasAdj || Math.abs(sumRaw - totalPaid) > 0.005)
+    ) {
+      const ratio = totalPaid / sumRaw;
+      const validSet = new Set(validIndices);
+      return rawAmts.map((amt, ix) =>
+        amt != null && validSet.has(ix) ? amt * ratio : amt,
+      );
+    }
+  }
+  return rawAmts;
+}
+
+export function receiptItemCostPerUnit(
+  i: ReceiptItem,
+  paidAmountOverride?: number | null,
+  requirePack = true,
+): number | null {
+  const u = requirePack ? totalUnits(i) : (totalUnits(i) ?? i.qty);
+  if (!u || u <= 0) return null;
+  const a =
+    paidAmountOverride !== undefined
+      ? paidAmountOverride
+      : i.amount != null
+        ? i.amount
+        : i.unit != null && i.qty != null
+          ? i.qty * i.unit
+          : null;
+  return a == null ? null : Math.round((a / u) * 10000) / 10000;
+}
+
+const costPerUnit = (i: ReceiptItem, paidAmountOverride?: number | null): number | null =>
+  receiptItemCostPerUnit(i, paidAmountOverride, true);
+
+const breakdownTargetUnits = (i: ReceiptItem): number => {
+  const tu = totalUnits(i);
+  if (tu != null && tu > 0) return tu;
+  return i.qty != null && i.qty > 0 ? Math.round(i.qty * 1000) / 1000 : 0;
+};
+
+const hasBreakdown = (i: ReceiptItem): boolean =>
+  Array.isArray(i.breakdown) &&
+  i.breakdown.some((b) => b.name.trim() !== '' && Number(b.units) > 0);
+
+function formatBreakdownProductName(b: ReceiptItemBreakdown): string {
+  const name = String(b.name || '').trim();
+  const variant = String(b.variant || '').trim();
+  if (!variant) return name;
+  if (name.toLowerCase().includes(variant.toLowerCase())) return name;
+  return `${name} - ${variant}`;
+}
+
+function dedupPurchases(lines: PurchaseLine[]): PurchaseLine[] {
+  const seen = new Set<string>();
+  const out: PurchaseLine[] = [];
+  for (const p of lines) {
+    const k = `${p.dateIso}|${normKey(p.supplier)}|${normKey(p.item)}|${p.units}|${p.amount ?? ''}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(p);
+  }
+  return out;
+}
+
+export function normalizeSizeDisplay(
+  numStr: string,
+  unitRaw: string,
+): {
+  sizeLabel: string;
+  sizeKey: string;
+} {
+  const num = parseFloat(numStr);
+  const cleanNum = Number.isFinite(num)
+    ? Number.isInteger(num)
+      ? String(num)
+      : String(num)
+    : numStr.trim();
+  const uUpper = unitRaw.toUpperCase() === 'GM' ? 'G' : unitRaw.toUpperCase();
+  const displayUnit = uUpper === 'L' ? 'L' : uUpper.toLowerCase();
+  return {
+    sizeLabel: `${cleanNum}${displayUnit}`,
+    sizeKey: `${cleanNum}${uUpper}`,
+  };
+}
+
+export function extractSizeWeight(
+  name: string,
+  desc = '',
+): { sizeLabel: string; sizeKey: string } {
+  const tryText = (raw: string): { sizeLabel: string; sizeKey: string } | null => {
+    const s = String(raw || '')
+      .toUpperCase()
+      .replace(/Ã—/g, 'X')
+      .replace(/(\d)O(?=\d|G\b|ML\b|KG\b)/g, '$10');
+    if (!s.trim()) return null;
+
+    const matches = [...s.matchAll(UNIT_WEIGHT_OR_VOL_RE)];
+    if (matches.length > 0) {
+      const last = matches[matches.length - 1];
+      return normalizeSizeDisplay(last[1], last[2]);
+    }
+
+    const packVol = s.match(
+      /\b\d+\s*[X*]\s*(100|125|150|180|200|225|240|250|275|300|320|325|330|350|375|400|450|500|600|750)\b(?!\s*[X*])/,
+    );
+    if (packVol) {
+      return normalizeSizeDisplay(packVol[1], 'ML');
+    }
+
+    return null;
+  };
+
+  return (
+    tryText(name) ||
+    tryText(desc) || {
+      sizeLabel: 'Standard',
+      sizeKey: 'STANDARD',
+    }
+  );
+}
+
+function toTitleCase(input: string): string {
+  return input
+    .toLowerCase()
+    .replace(/\b([a-z0-9])/g, (c) => c.toUpperCase())
+    .trim();
+}
+
+export function cleanProductForStock(rawName: string): {
+  productName: string;
+  productKey: string;
+} {
+  let s = String(rawName || '')
+    .toUpperCase()
+    .replace(/Ã—/g, 'X')
+    .replace(/\bASSOTRED\b/g, 'ASSORTED')
+    .replace(/\bKROISAN\b/g, 'KROISAN')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\b\d+(?:\.\d+)?\s*(?:[X*]\s*\d+(?:\.\d+)?)+\s*(?:ML|L|KG|GM|G|OZ)?\b/g, ' ')
+    .replace(/\b\d+(?:\.\d+)?\s*(?:ML|L|KG|GM|G|OZ)\b/g, ' ')
+    .replace(/\b\d+\s*['â€™`]?\s*S\b/g, ' ')
+    .replace(/\b(?:CTN|CARTON|CASE|PEK|PACK|PKT|PKTS|NO RETURN)\b/g, ' ')
+    .replace(/\s*\/\s*/g, ' / ')
+    .replace(/[^\w\s/&'.-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  s = s.replace(/^\/+|\/+$/g, '').trim();
+  s = s.replace(/\bMI\s+MI\b/g, 'MI');
+
+  const cleanedUpper = s.trim() || String(rawName || '').trim().toUpperCase();
+  const productKey = normKey(cleanedUpper);
+  const productName = toTitleCase(cleanedUpper.replace(/\s+\/\s+/g, ' / '));
+  return { productName, productKey };
+}
+
+export function skuDisplayLabel(productName: string, sizeLabel: string): string {
+  return sizeLabel && sizeLabel !== 'Standard' ? `${productName} (${sizeLabel})` : productName;
+}
+
+export function normCatalogText(s: string): string {
+  return String(s || '')
+    .toUpperCase()
+    .replace(/\s*&\s*/g, '&')
+    .replace(/['â€™`]/g, '')
+    .replace(/[^A-Z0-9&]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function normCatalogBarcode(s: string): string {
+  const raw = String(s || '').trim();
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length >= 6) return digits;
+  return raw.toUpperCase();
+}
+
+export function normalizeCatalogSizeLabel(raw: string | undefined): {
+  sizeLabel: string;
+  sizeKey: string;
+} {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || trimmed.toLowerCase() === 'standard') {
+    return { sizeLabel: 'Standard', sizeKey: 'STANDARD' };
+  }
+  const parsed = extractSizeWeight(trimmed);
+  if (parsed.sizeKey !== 'STANDARD') {
+    return parsed;
+  }
+  return {
+    sizeLabel: trimmed,
+    sizeKey: normCatalogText(trimmed) || 'STANDARD',
+  };
+}
+
+export function formatCatalogProductLabel(
+  p: Pick<CatalogProduct, 'name' | 'sizeLabel'>,
+): string {
+  const sz = (p.sizeLabel || '').trim();
+  return sz && sz.toLowerCase() !== 'standard' ? `${p.name} (${sz})` : p.name;
+}
+
+export function catalogSkuKey(productId: number): string {
+  return `${CAT_SKU_PREFIX}${productId}`;
+}
+
+export function parseCatalogIdFromRef(ref: string | undefined | null): number | null {
+  if (!ref) return null;
+  if (ref.startsWith(CAT_SKU_PREFIX)) {
+    const id = Number(ref.slice(CAT_SKU_PREFIX.length));
+    return Number.isInteger(id) && id > 0 ? id : null;
+  }
+  if (ref.startsWith(CAT_MAP_PREFIX)) {
+    const id = Number(ref.slice(CAT_MAP_PREFIX.length));
+    return Number.isInteger(id) && id > 0 ? id : null;
+  }
+  return null;
+}
+
+export function buildCatalogIndex(products: CatalogProduct[]): {
+  byId: Map<number, CatalogProduct>;
+  byBarcode: Map<string, CatalogProduct>;
+  bySupplierAlias: Map<string, CatalogProduct>;
+  byVendingAlias: Map<string, CatalogProduct>;
+  byNameSize: Map<string, CatalogProduct>;
+  byNameOnly: Map<string, CatalogProduct[]>;
+} {
+  const byId = new Map<number, CatalogProduct>();
+  const byBarcode = new Map<string, CatalogProduct>();
+  const bySupplierAlias = new Map<string, CatalogProduct>();
+  const byVendingAlias = new Map<string, CatalogProduct>();
+  const byNameSize = new Map<string, CatalogProduct>();
+  const byNameOnly = new Map<string, CatalogProduct[]>();
+
+  const ordered = products
+    .slice()
+    .sort((a, b) => Number(b.active) - Number(a.active) || a.id - b.id);
+
+  for (const p of ordered) {
+    byId.set(p.id, p);
+
+    const bc = normCatalogBarcode(p.barcode);
+    if (bc && !byBarcode.has(bc)) {
+      byBarcode.set(bc, p);
+    }
+
+    const sz = normalizeCatalogSizeLabel(p.sizeLabel);
+    const nk = normCatalogText(p.name);
+    if (nk) {
+      const nsKey = `${nk}::${sz.sizeKey}`;
+      if (!byNameSize.has(nsKey)) byNameSize.set(nsKey, p);
+      const list = byNameOnly.get(nk) || [];
+      list.push(p);
+      byNameOnly.set(nk, list);
+
+      const fullNorm = normCatalogText(formatCatalogProductLabel(p));
+      if (fullNorm && !byVendingAlias.has(fullNorm)) {
+        byVendingAlias.set(fullNorm, p);
+      }
+    }
+
+    for (const al of p.supplierAliases || []) {
+      const ak = normCatalogText(al);
+      if (ak && !bySupplierAlias.has(ak)) {
+        bySupplierAlias.set(ak, p);
+      }
+    }
+
+    for (const val of p.vendingAliases || []) {
+      const vk = normCatalogText(val);
+      if (vk && !byVendingAlias.has(vk)) {
+        byVendingAlias.set(vk, p);
+      }
+    }
+  }
+
+  return {
+    byId,
+    byBarcode,
+    bySupplierAlias,
+    byVendingAlias,
+    byNameSize,
+    byNameOnly,
+  };
+}
+
+export function matchCatalogProductForReceiptItem(
+  item: {
+    catalogProductId?: number | null;
+    code?: string;
+    name?: string;
+    size?: string;
+    desc?: string;
+  },
+  products: CatalogProduct[],
+  index = buildCatalogIndex(products),
+): CatalogProduct | null {
+  if (!products.length) return null;
+
+  if (item.catalogProductId && index.byId.has(item.catalogProductId)) {
+    return index.byId.get(item.catalogProductId)!;
+  }
+
+  const bc = item.code ? normCatalogBarcode(item.code) : '';
+  if (bc && bc.length >= 6 && index.byBarcode.has(bc)) {
+    return index.byBarcode.get(bc)!;
+  }
+
+  const rawName = String(item.name || '').trim();
+  if (!rawName) return null;
+  const rawNorm = normCatalogText(rawName);
+  if (rawNorm && index.bySupplierAlias.has(rawNorm)) {
+    return index.bySupplierAlias.get(rawNorm)!;
+  }
+
+  const cleaned = cleanProductForStock(rawName);
+  const cleanNorm = normCatalogText(cleaned.productName);
+  const explicitSz = normalizeCatalogSizeLabel(item.size);
+  const parsedSz =
+    explicitSz.sizeKey !== 'STANDARD'
+      ? explicitSz
+      : extractSizeWeight(rawName, item.desc || '');
+
+  for (const nameCand of [rawNorm, cleanNorm]) {
+    if (!nameCand) continue;
+    if (parsedSz.sizeKey !== 'STANDARD') {
+      const exact = index.byNameSize.get(`${nameCand}::${parsedSz.sizeKey}`);
+      if (exact) return exact;
+    }
+    const candidates = index.byNameOnly.get(nameCand);
+    if (candidates && candidates.length === 1) {
+      const only = candidates[0];
+      const onlySz = normalizeCatalogSizeLabel(only.sizeLabel).sizeKey;
+      if (
+        parsedSz.sizeKey === 'STANDARD' ||
+        onlySz === 'STANDARD' ||
+        onlySz === parsedSz.sizeKey
+      ) {
+        return only;
+      }
+    }
+    const stdExact = index.byNameSize.get(`${nameCand}::STANDARD`);
+    if (stdExact && parsedSz.sizeKey === 'STANDARD') {
+      return stdExact;
+    }
+  }
+
+  return null;
+}
+
+export function matchCatalogProductForVendingName(
+  vendingName: string,
+  mappings: Record<string, string>,
+  products: CatalogProduct[],
+  index = buildCatalogIndex(products),
+): { product: CatalogProduct; source: 'mapped' | 'alias' | 'exact' } | null {
+  if (!products.length || !vendingName.trim()) return null;
+
+  const skuMapId = parseCatalogIdFromRef(mappings[`${SKU_MAP_PREFIX}${vendingName}`]);
+  if (skuMapId && index.byId.has(skuMapId)) {
+    return { product: index.byId.get(skuMapId)!, source: 'mapped' };
+  }
+
+  const vendMapId = parseCatalogIdFromRef(mappings[vendingName]);
+  if (vendMapId && index.byId.has(vendMapId)) {
+    return { product: index.byId.get(vendMapId)!, source: 'mapped' };
+  }
+
+  const vk = normCatalogText(vendingName);
+  if (vk && index.byVendingAlias.has(vk)) {
+    return { product: index.byVendingAlias.get(vk)!, source: 'alias' };
+  }
+
+  const vSize = extractSizeWeight(vendingName);
+  const vCleaned = normCatalogText(cleanProductForStock(vendingName).productName);
+  for (const nm of [vk, vCleaned]) {
+    if (!nm) continue;
+    if (vSize.sizeKey !== 'STANDARD') {
+      const exact = index.byNameSize.get(`${nm}::${vSize.sizeKey}`);
+      if (exact) return { product: exact, source: 'exact' };
+    }
+    const onlyList = index.byNameOnly.get(nm);
+    if (onlyList && onlyList.length === 1) {
+      return { product: onlyList[0], source: 'exact' };
+    }
+  }
+
+  return null;
+}
+
+export function buildManualSkuKey(
+  productName: string,
+  sizeInput: string,
+): {
+  skuKey: string;
+  productKey: string;
+  productName: string;
+  sizeKey: string;
+  sizeLabel: string;
+} {
+  const cleanName = productName.trim() || 'Stock Item';
+  const productKey = normKey(cleanName) || normKey(cleanProductForStock(cleanName).productName);
+  const rawSize = sizeInput.trim();
+  let sizeLabel = 'Standard';
+  let sizeKey = 'STANDARD';
+  if (rawSize && rawSize.toLowerCase() !== 'standard') {
+    const parsed = extractSizeWeight(rawSize);
+    if (parsed.sizeKey !== 'STANDARD') {
+      sizeLabel = parsed.sizeLabel;
+      sizeKey = parsed.sizeKey;
+    } else {
+      sizeLabel = rawSize;
+      sizeKey = normKey(rawSize) || 'STANDARD';
+    }
+  }
+  return {
+    skuKey: `${productKey}::${sizeKey}`,
+    productKey,
+    productName: cleanName,
+    sizeKey,
+    sizeLabel,
+  };
+}
+
+export function collectStockPurchases(
+  receipts: Array<Omit<ReceiptRecord, 'blobs' | 'full'>>,
+  filePurchases: PurchaseLine[],
+): StockPurchaseDetail[] {
+  const fromReceipts: StockPurchaseDetail[] = [];
+  const receiptDedupKeys = new Set<string>();
+
+  receipts
+    .filter((r) => r.status !== 'reading' && r.status !== 'queued')
+    .forEach((r) => {
+      const paidLineAmts = computeReceiptPaidLineAmounts(r);
+      (r.items || []).forEach((it, itemIdx) => {
+        if (!hasItem(it) || !it.name || !it.name.trim()) return;
+        const units = totalUnits(it) ?? it.qty ?? 0;
+        const paidAmtRaw = paidLineAmts[itemIdx] ?? null;
+        const amount = paidAmtRaw != null ? round2(paidAmtRaw) : null;
+        const unitCost =
+          receiptItemCostPerUnit(it, paidAmtRaw, false) ??
+          (paidAmtRaw == null && (!packOK(it) || it.pack === 1) ? it.unit ?? null : null);
+
+        const dk = `${r.d?.date || ''}|${normKey(r.d?.supplier || '')}|${normKey(it.name)}|${units}|${amount ?? ''}`;
+        receiptDedupKeys.add(dk);
+
+        if (hasBreakdown(it)) {
+          const valid = (it.breakdown || []).filter((b) => b.name.trim() && b.units > 0);
+          const parentUnits =
+            breakdownTargetUnits(it) || valid.reduce((a, b) => a + b.units, 0);
+          const parentSize = extractSizeWeight(it.name, it.desc);
+
+          valid.forEach((b) => {
+            const explicitProduct = formatBreakdownProductName(b);
+            const rawExplicitSize = (b.size || '').trim();
+            const explicitSize =
+              rawExplicitSize ||
+              (parentSize.sizeKey !== 'STANDARD' ? parentSize.sizeLabel : '');
+            const displayRaw = explicitSize
+              ? `${explicitProduct} (${explicitSize})`
+              : explicitProduct;
+            const bUnits = round2(b.units);
+            const bAmount =
+              amount != null && parentUnits > 0
+                ? round2((amount * bUnits) / parentUnits)
+                : unitCost != null
+                  ? round2(unitCost * bUnits)
+                  : null;
+
+            const bdk = `${r.d?.date || ''}|${normKey(r.d?.supplier || '')}|${normKey(explicitProduct)}|${bUnits}|${bAmount ?? ''}`;
+            receiptDedupKeys.add(bdk);
+
+            fromReceipts.push({
+              rawKey: normKey(displayRaw),
+              rawName: displayRaw,
+              dateIso: r.d?.date || '',
+              supplier: r.d?.supplier || '',
+              receiptNo: r.d?.receiptNo || '',
+              source: `Receipt: ${r.name}`,
+              code: (it.code || '').trim(),
+              brand: (it.brand || '').trim(),
+              desc: (it.desc || '').trim(),
+              qty: bUnits,
+              pack: 1,
+              units: bUnits,
+              unitCost,
+              amount: bAmount,
+              receiptId: r.id,
+              receiptItemIdx: itemIdx,
+              catalogProductId: b.catalogProductId ?? null,
+              explicitProduct,
+              explicitVariant: (b.variant || '').trim(),
+              explicitSize,
+              parentRawName: it.name.trim(),
+              isBreakdown: true,
+            });
+          });
+          return;
+        }
+
+        fromReceipts.push({
+          rawKey: normKey(it.name),
+          rawName: it.name.trim(),
+          dateIso: r.d?.date || '',
+          supplier: r.d?.supplier || '',
+          receiptNo: r.d?.receiptNo || '',
+          source: `Receipt: ${r.name}`,
+          code: (it.code || '').trim(),
+          brand: (it.brand || '').trim(),
+          desc: (it.desc || '').trim(),
+          catalogProductId: it.catalogProductId ?? null,
+          explicitSize: (it.size || '').trim() || undefined,
+          qty: it.qty,
+          pack: it.pack,
+          units: round2(units),
+          unitCost,
+          amount,
+          receiptId: r.id,
+          receiptItemIdx: itemIdx,
+          isBreakdown: false,
+        });
+      });
+    });
+
+  const cleanFiles = dedupPurchases(filePurchases);
+  cleanFiles.forEach((fp) => {
+    const dk = `${fp.dateIso}|${normKey(fp.supplier)}|${normKey(fp.item)}|${fp.units}|${fp.amount ?? ''}`;
+    if (receiptDedupKeys.has(dk)) return;
+    fromReceipts.push({
+      rawKey: normKey(fp.item),
+      rawName: fp.item.trim(),
+      dateIso: fp.dateIso || '',
+      supplier: fp.supplier || '',
+      receiptNo: '',
+      source: fp.source || 'Purchase file',
+      code: '',
+      brand: '',
+      desc: '',
+      qty: fp.units,
+      pack: 1,
+      units: round2(fp.units || 0),
+      unitCost: fp.costPerUnit,
+      amount: fp.amount,
+    });
+  });
+
+  return fromReceipts;
+}
+
+function skuMatchTokens(text: string): string[] {
+  const joinedAmp = String(text || '').replace(/([A-Za-z0-9])&([A-Za-z0-9])/g, '$1$2');
+  return normKey(joinedAmp)
+    .split(' ')
+    .filter((t) => t.length >= 2);
+}
+
+export function suggestSkuMatch(
+  machineClean: string,
+  skus: StockSkuRow[],
+): { skuKey: string; score: number } | null {
+  if (!skus.length || !machineClean.trim()) return null;
+  const saleSize = extractSizeWeight(machineClean).sizeKey;
+  const saleTokens = new Set(skuMatchTokens(machineClean));
+  if (!saleTokens.size) return null;
+
+  let bestSku = '';
+  let bestScore = 0;
+
+  for (const sku of skus) {
+    const brandTokens = skuMatchTokens(sku.brands.join(' '));
+    const primaryTokens = skuMatchTokens(`${sku.productName} ${sku.brands.join(' ')}`);
+    const descTokens = skuMatchTokens(sku.purchaseLines.map((l) => l.desc).join(' '));
+    if (!primaryTokens.length && !descTokens.length) continue;
+
+    let weightedHits = 0;
+    let primaryHits = 0;
+    let brandHits = 0;
+    saleTokens.forEach((t) => {
+      if (brandTokens.includes(t)) {
+        brandHits += 1;
+      }
+      const hitPrimary =
+        primaryTokens.includes(t) ||
+        (t.length >= 3 &&
+          primaryTokens.some((pt) => pt.length >= 3 && (pt.includes(t) || t.includes(pt))));
+      if (hitPrimary) {
+        weightedHits += 1;
+        primaryHits += 1;
+        return;
+      }
+      const hitDesc =
+        descTokens.includes(t) ||
+        (t.length >= 4 &&
+          descTokens.some((dt) => dt.length >= 4 && (dt.includes(t) || t.includes(dt))));
+      if (hitDesc) {
+        weightedHits += 0.5;
+      }
+    });
+    if (weightedHits === 0 || (primaryHits === 0 && weightedHits < 0.9)) continue;
+
+    let score = weightedHits / saleTokens.size + (brandHits > 0 ? 0.25 : 0);
+    if (saleSize !== 'STANDARD') {
+      if (sku.sizeKey === saleSize) score += 0.35;
+      else if (sku.sizeKey !== 'STANDARD') score -= 0.25;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestSku = sku.skuKey;
+    }
+  }
+
+  return bestScore >= 0.45 && bestSku ? { skuKey: bestSku, score: bestScore } : null;
+}
+
+export function computeStockReconciliation(params: {
+  receipts: Array<Omit<ReceiptRecord, 'blobs' | 'full'>>;
+  filePurchases: PurchaseLine[];
+  sales: VendingSaleRow[];
+  mappings: Record<string, string>;
+  stockEdits: Record<string, VendingStockEdit>;
+  lowThreshold?: number;
+  products?: CatalogProduct[];
+}): StockReconciliationResult {
+  const {
+    receipts,
+    filePurchases,
+    sales,
+    mappings,
+    stockEdits,
+    lowThreshold = 5,
+    products = [],
+  } = params;
+
+  const catalogIndex = buildCatalogIndex(products);
+  const purchaseDetails = collectStockPurchases(receipts, filePurchases);
+
+  const barcodeSkuMap = new Map<string, string>();
+  const rawKeyToSkuKey = new Map<string, string>();
+  const legacyKeyToCatSkuKey = new Map<string, string>();
+  const catIdToSkuKey = new Map<number, string>();
+
+  const skuMap = new Map<
+    string,
+    {
+      skuKey: string;
+      catalogProductId: number | null;
+      productKey: string;
+      sizeKey: string;
+      productName: string;
+      sizeLabel: string;
+      brands: Set<string>;
+      codes: Set<string>;
+      suppliers: Set<string>;
+      rawNormKeys: Set<string>;
+      bought: number;
+      totalPurchaseAmount: number;
+      costWeightedSum: number;
+      costUnitCount: number;
+      purchaseLines: StockPurchaseDetail[];
+    }
+  >();
+
+  for (const line of purchaseDetails) {
+    const rawOverride = stockEdits[`${RAW_OVERRIDE_PREFIX}${line.rawKey}`];
+    const autoProd = cleanProductForStock(line.rawName);
+    const autoSize = extractSizeWeight(line.rawName, line.desc);
+
+    let productName =
+      rawOverride?.productOverride?.trim() ||
+      line.explicitProduct?.trim() ||
+      autoProd.productName;
+    let productKey = normKey(productName) || autoProd.productKey;
+
+    let sizeLabel = autoSize.sizeLabel;
+    let sizeKey = autoSize.sizeKey;
+    const sizeSource = rawOverride?.sizeOverride?.trim() || line.explicitSize?.trim() || '';
+    if (sizeSource) {
+      const parsed = extractSizeWeight(sizeSource);
+      if (parsed.sizeKey !== 'STANDARD') {
+        sizeLabel = parsed.sizeLabel;
+        sizeKey = parsed.sizeKey;
+      } else if (sizeSource.toLowerCase() === 'standard') {
+        sizeLabel = 'Standard';
+        sizeKey = 'STANDARD';
+      } else {
+        sizeLabel = sizeSource;
+        sizeKey = normKey(sizeSource) || 'STANDARD';
+      }
+    }
+
+    const legacySkuKey = `${productKey}::${sizeKey}`;
+    const matchedCatalog = !rawOverride?.productOverride
+      ? matchCatalogProductForReceiptItem(
+          {
+            catalogProductId: line.catalogProductId,
+            code: line.isBreakdown ? '' : line.code,
+            name: line.isBreakdown ? line.explicitProduct || line.rawName : line.rawName,
+            size: line.explicitSize,
+            desc: line.desc,
+          },
+          products,
+          catalogIndex,
+        )
+      : null;
+
+    let skuKey = legacySkuKey;
+    let catalogProductId: number | null = null;
+
+    if (matchedCatalog) {
+      catalogProductId = matchedCatalog.id;
+      skuKey = catalogSkuKey(matchedCatalog.id);
+      productName = matchedCatalog.name;
+      productKey = normKey(matchedCatalog.name) || productKey;
+      const catSz = normalizeCatalogSizeLabel(matchedCatalog.sizeLabel);
+      sizeLabel = catSz.sizeLabel;
+      sizeKey = catSz.sizeKey;
+      legacyKeyToCatSkuKey.set(legacySkuKey, skuKey);
+      legacyKeyToCatSkuKey.set(`${productKey}::${sizeKey}`, skuKey);
+      catIdToSkuKey.set(matchedCatalog.id, skuKey);
+    } else {
+      const cleanCode = line.code.replace(/\D/g, '');
+      if (!line.isBreakdown && !rawOverride?.productOverride && cleanCode.length >= 8) {
+        const barcodeKey = `${cleanCode}::${sizeKey}`;
+        const existingSku = barcodeSkuMap.get(barcodeKey);
+        if (existingSku) {
+          skuKey = existingSku;
+        } else {
+          barcodeSkuMap.set(barcodeKey, skuKey);
+        }
+      }
+    }
+
+    rawKeyToSkuKey.set(line.rawKey, skuKey);
+
+    let bucket = skuMap.get(skuKey);
+    if (!bucket) {
+      bucket = {
+        skuKey,
+        catalogProductId,
+        productKey,
+        sizeKey,
+        productName,
+        sizeLabel,
+        brands: new Set(),
+        codes: new Set(),
+        suppliers: new Set(),
+        rawNormKeys: new Set(),
+        bought: 0,
+        totalPurchaseAmount: 0,
+        costWeightedSum: 0,
+        costUnitCount: 0,
+        purchaseLines: [],
+      };
+      skuMap.set(skuKey, bucket);
+    }
+
+    if (matchedCatalog?.brand) bucket.brands.add(matchedCatalog.brand);
+    if (matchedCatalog?.barcode) bucket.codes.add(matchedCatalog.barcode);
+    if (line.brand) bucket.brands.add(line.brand);
+    if (line.code) bucket.codes.add(line.code);
+    if (line.supplier) bucket.suppliers.add(line.supplier);
+    bucket.rawNormKeys.add(line.rawKey);
+    bucket.bought = round2(bucket.bought + (line.units || 0));
+
+    const lineAmount =
+      line.amount != null
+        ? line.amount
+        : line.unitCost != null && line.units > 0
+          ? round2(line.unitCost * line.units)
+          : null;
+    if (lineAmount != null) {
+      bucket.totalPurchaseAmount = round2(bucket.totalPurchaseAmount + lineAmount);
+    }
+    if (line.unitCost != null && line.units > 0) {
+      bucket.costWeightedSum += line.unitCost * line.units;
+      bucket.costUnitCount += line.units;
+    } else if (lineAmount != null && line.units > 0) {
+      bucket.costWeightedSum += lineAmount;
+      bucket.costUnitCount += line.units;
+    }
+
+    bucket.purchaseLines.push(line);
+  }
+
+  // Hydrate manual/carried-forward stock entries stored in stockEdits
+  const bridgedLegacyEditMap = new Map<string, VendingStockEdit>();
+  for (const [editKey, edit] of Object.entries(stockEdits || {})) {
+    if (!edit || editKey.startsWith(RAW_OVERRIDE_PREFIX)) continue;
+
+    // If this edit belongs to a catalog product SKU already created from purchases, bridge it
+    const bridgedCatKey =
+      legacyKeyToCatSkuKey.get(editKey) ||
+      (edit.catalogProductId ? catIdToSkuKey.get(edit.catalogProductId) : undefined);
+    if (bridgedCatKey && bridgedCatKey !== editKey && skuMap.has(bridgedCatKey)) {
+      bridgedLegacyEditMap.set(bridgedCatKey, edit);
+      continue;
+    }
+
+    if (skuMap.has(editKey)) continue;
+    const hasValues =
+      (typeof edit.opening === 'number' && edit.opening !== 0) ||
+      (typeof edit.adjustment === 'number' && edit.adjustment !== 0) ||
+      (typeof edit.counted === 'number' && Number.isFinite(edit.counted)) ||
+      Boolean(edit.productName && edit.productName.trim());
+    if (!hasValues) continue;
+
+    const directCatId =
+      parseCatalogIdFromRef(editKey) ??
+      (edit.catalogProductId && catalogIndex.byId.has(edit.catalogProductId)
+        ? edit.catalogProductId
+        : null);
+    const catalogProd =
+      (directCatId ? catalogIndex.byId.get(directCatId) : undefined) ||
+      (edit.productName
+        ? matchCatalogProductForReceiptItem(
+            {
+              catalogProductId: directCatId,
+              name: edit.productName,
+              size: edit.sizeLabel,
+            },
+            products,
+            catalogIndex,
+          )
+        : null);
+
+    if (catalogProd) {
+      const catKey = catalogSkuKey(catalogProd.id);
+      const catSz = normalizeCatalogSizeLabel(catalogProd.sizeLabel);
+      const catProdKey = normKey(catalogProd.name);
+      legacyKeyToCatSkuKey.set(editKey, catKey);
+      legacyKeyToCatSkuKey.set(`${catProdKey}::${catSz.sizeKey}`, catKey);
+      catIdToSkuKey.set(catalogProd.id, catKey);
+      if (catKey !== editKey) {
+        bridgedLegacyEditMap.set(catKey, edit);
+      }
+      if (!skuMap.has(catKey)) {
+        const bSet = new Set<string>();
+        const cSet = new Set<string>();
+        if (catalogProd.brand) bSet.add(catalogProd.brand);
+        if (catalogProd.barcode) cSet.add(catalogProd.barcode);
+        skuMap.set(catKey, {
+          skuKey: catKey,
+          catalogProductId: catalogProd.id,
+          productKey: catProdKey,
+          sizeKey: catSz.sizeKey,
+          productName: catalogProd.name,
+          sizeLabel: catSz.sizeLabel,
+          brands: bSet,
+          codes: cSet,
+          suppliers: new Set(),
+          rawNormKeys: new Set(),
+          bought: 0,
+          totalPurchaseAmount: 0,
+          costWeightedSum: 0,
+          costUnitCount: 0,
+          purchaseLines: [],
+        });
+      }
+      continue;
+    }
+
+    const [keyProdPart, keySizePart] = editKey.split('::');
+    const prodName = edit.productName?.trim() || toTitleCase(keyProdPart || 'Manual Stock Item');
+    const sizeRaw = edit.sizeLabel?.trim() || keySizePart || 'Standard';
+    const parsedSize = extractSizeWeight(sizeRaw);
+    const sizeLabel =
+      sizeRaw.toUpperCase() === 'STANDARD'
+        ? 'Standard'
+        : parsedSize.sizeKey !== 'STANDARD'
+          ? parsedSize.sizeLabel
+          : edit.sizeLabel?.trim() || sizeRaw;
+    const sizeKey =
+      sizeRaw.toUpperCase() === 'STANDARD'
+        ? 'STANDARD'
+        : parsedSize.sizeKey !== 'STANDARD'
+          ? parsedSize.sizeKey
+          : normKey(sizeRaw) || 'STANDARD';
+
+    skuMap.set(editKey, {
+      skuKey: editKey,
+      catalogProductId: directCatId,
+      productKey: keyProdPart || normKey(prodName),
+      sizeKey,
+      productName: prodName,
+      sizeLabel,
+      brands: new Set(),
+      codes: new Set(),
+      suppliers: new Set(),
+      rawNormKeys: new Set(),
+      bought: 0,
+      totalPurchaseAmount: 0,
+      costWeightedSum: 0,
+      costUnitCount: 0,
+      purchaseLines: [],
+    });
+  }
+
+  const validSales = sales.filter((s) => !isFailedSale(s));
+  const salesGroupMap = new Map<
+    string,
+    {
+      productClean: string;
+      sampleRaw: string;
+      unitsSold: number;
+      salesAmount: number;
+      lastSaleDate: string;
+      machines: Map<string, { units: number; sales: number }>;
+    }
+  >();
+
+  for (const s of validSales) {
+    const key = s.productClean || s.productRaw || 'Unknown Product';
+    let grp = salesGroupMap.get(key);
+    if (!grp) {
+      grp = {
+        productClean: key,
+        sampleRaw: s.productRaw || key,
+        unitsSold: 0,
+        salesAmount: 0,
+        lastSaleDate: s.dateIso || '',
+        machines: new Map(),
+      };
+      salesGroupMap.set(key, grp);
+    }
+    const qty = s.qty || 0;
+    const rev = s.sales || 0;
+    grp.unitsSold = round2(grp.unitsSold + qty);
+    grp.salesAmount = round2(grp.salesAmount + rev);
+    if (s.dateIso && s.dateIso > grp.lastSaleDate) {
+      grp.lastSaleDate = s.dateIso;
+    }
+    const mach = (s.machine || 'VM 1').trim() || 'VM 1';
+    const curM = grp.machines.get(mach) || { units: 0, sales: 0 };
+    curM.units = round2(curM.units + qty);
+    curM.sales = round2(curM.sales + rev);
+    grp.machines.set(mach, curM);
+  }
+
+  const prelimSkus: StockSkuRow[] = [...skuMap.values()].map((b) => ({
+    skuKey: b.skuKey,
+    catalogProductId: b.catalogProductId,
+    productKey: b.productKey,
+    sizeKey: b.sizeKey,
+    productName: b.productName,
+    sizeLabel: b.sizeLabel,
+    brands: [...b.brands].sort(),
+    codes: [...b.codes].sort(),
+    suppliers: [...b.suppliers].sort(),
+    rawNormKeys: [...b.rawNormKeys],
+    opening: 0,
+    adjustment: 0,
+    adjustNote: '',
+    bought: b.bought,
+    available: b.bought,
+    sold: 0,
+    oldStockSold: 0,
+    inStock: b.bought,
+    counted: '',
+    diff: '',
+    avgUnitCost:
+      b.costUnitCount > 0 ? round2((b.costWeightedSum / b.costUnitCount) * 100) / 100 : null,
+    stockValue: null,
+    totalPurchaseAmount: b.totalPurchaseAmount,
+    purchaseCount: b.purchaseLines.length,
+    isManualOnly: b.purchaseLines.length === 0,
+    status: 'in_stock',
+    purchaseLines: b.purchaseLines.sort((a, c) => (c.dateIso || '').localeCompare(a.dateIso || '')),
+    salesLinks: [],
+    machineBreakdown: [],
+  }));
+
+  const skuByKey = new Map(prelimSkus.map((s) => [s.skuKey, s]));
+  const saleMatches: SaleReconcileRow[] = [];
+
+  for (const grp of salesGroupMap.values()) {
+    const explicitSkuMap = mappings[`${SKU_MAP_PREFIX}${grp.productClean}`];
+    let matchedSkuKey = '';
+    let matchSource: SaleReconcileRow['matchSource'] = 'unmatched';
+
+    const resolveSkuRef = (ref: string | undefined): string => {
+      if (!ref) return '';
+      if (skuByKey.has(ref)) return ref;
+      const cid = parseCatalogIdFromRef(ref);
+      if (cid) {
+        const ck = catIdToSkuKey.get(cid) || catalogSkuKey(cid);
+        if (skuByKey.has(ck)) return ck;
+      }
+      const remapped = legacyKeyToCatSkuKey.get(ref);
+      if (remapped && skuByKey.has(remapped)) return remapped;
+      return '';
+    };
+
+    if (explicitSkuMap === IGNORE_SKU_VALUE || explicitSkuMap === OLD_STOCK_MARKER) {
+      matchSource = 'ignored';
+    } else {
+      const resolvedExplicit = resolveSkuRef(explicitSkuMap);
+      if (resolvedExplicit) {
+        matchedSkuKey = resolvedExplicit;
+        matchSource = 'confirmed';
+      } else {
+        const vendingRawTarget = mappings[grp.productClean];
+        if (vendingRawTarget === OLD_STOCK_MARKER || vendingRawTarget === IGNORE_SKU_VALUE) {
+          matchSource = 'ignored';
+        } else if (vendingRawTarget) {
+          const resolvedVendRef = resolveSkuRef(vendingRawTarget);
+          if (resolvedVendRef) {
+            matchedSkuKey = resolvedVendRef;
+            matchSource = 'vending_map';
+          } else {
+            const mappedSku = rawKeyToSkuKey.get(normKey(vendingRawTarget));
+            if (mappedSku && skuByKey.has(mappedSku)) {
+              matchedSkuKey = mappedSku;
+              matchSource = 'vending_map';
+            }
+          }
+        }
+        if (!matchedSkuKey && matchSource !== 'ignored' && products.length > 0) {
+          const catMatch = matchCatalogProductForVendingName(
+            grp.productClean,
+            mappings,
+            products,
+            catalogIndex,
+          );
+          if (catMatch) {
+            const ck = catalogSkuKey(catMatch.product.id);
+            if (skuByKey.has(ck)) {
+              matchedSkuKey = ck;
+              matchSource =
+                catMatch.source === 'mapped'
+                  ? 'confirmed'
+                  : catMatch.source === 'alias'
+                    ? 'vending_map'
+                    : 'auto';
+            }
+          }
+        }
+        if (!matchedSkuKey && matchSource !== 'ignored') {
+          const auto = suggestSkuMatch(grp.productClean, prelimSkus);
+          if (auto && skuByKey.has(auto.skuKey)) {
+            matchedSkuKey = auto.skuKey;
+            matchSource = 'auto';
+          }
+        }
+      }
+    }
+
+    const machineBreakdown: MachineSaleSplit[] = [...grp.machines.entries()]
+      .map(([machine, v]) => ({ machine, units: v.units, sales: v.sales }))
+      .sort((a, b) => b.units - a.units || a.machine.localeCompare(b.machine));
+
+    if (matchedSkuKey && matchSource !== 'ignored') {
+      const target = skuByKey.get(matchedSkuKey)!;
+      target.sold = round2(target.sold + grp.unitsSold);
+      target.salesLinks.push({
+        productClean: grp.productClean,
+        unitsSold: grp.unitsSold,
+        salesTotal: grp.salesAmount,
+        matchSource: matchSource as 'confirmed' | 'vending_map' | 'auto',
+        machineBreakdown,
+      });
+      machineBreakdown.forEach((mb) => {
+        const existingMb = target.machineBreakdown.find((x) => x.machine === mb.machine);
+        if (existingMb) {
+          existingMb.units = round2(existingMb.units + mb.units);
+          existingMb.sales = round2(existingMb.sales + mb.sales);
+        } else {
+          target.machineBreakdown.push({ ...mb });
+        }
+      });
+      target.machineBreakdown.sort(
+        (a, b) => b.units - a.units || a.machine.localeCompare(b.machine),
+      );
+    }
+
+    saleMatches.push({
+      productClean: grp.productClean,
+      sampleRaw: grp.sampleRaw,
+      unitsSold: grp.unitsSold,
+      salesAmount: grp.salesAmount,
+      lastSaleDate: grp.lastSaleDate,
+      matchedSkuKey,
+      matchedSkuLabel: '',
+      matchSource,
+      skuInStock: null,
+      machineBreakdown,
+    });
+  }
+
+  for (const sku of prelimSkus) {
+    const directEdit = stockEdits[sku.skuKey];
+    const bridgedEdit = bridgedLegacyEditMap.get(sku.skuKey);
+    const edit: VendingStockEdit = bridgedEdit
+      ? { ...bridgedEdit, ...directEdit }
+      : directEdit || {};
+    const opening = Number.isFinite(edit.opening as number) ? Number(edit.opening) : 0;
+    const adjustment = Number.isFinite(edit.adjustment as number) ? Number(edit.adjustment) : 0;
+    const adjustNote = typeof edit.adjustNote === 'string' ? edit.adjustNote.trim() : '';
+    const available = round2(Math.max(0, opening + adjustment + sku.bought));
+    const rawRem = round2(available - sku.sold);
+    const inStock = Math.max(0, rawRem);
+    const oldStockSold = rawRem < 0 ? round2(-rawRem) : 0;
+    const counted: number | '' =
+      typeof edit.counted === 'number' && Number.isFinite(edit.counted) ? edit.counted : '';
+    const diff: number | '' = counted === '' ? '' : round2(counted - inStock);
+
+    sku.opening = opening;
+    sku.adjustment = adjustment;
+    sku.adjustNote = adjustNote;
+    sku.available = available;
+    sku.oldStockSold = oldStockSold;
+    sku.inStock = inStock;
+    sku.counted = counted;
+    sku.diff = diff;
+
+    const rawBucket = skuMap.get(sku.skuKey)!;
+    const manualCost =
+      typeof edit.unitCost === 'number' && Number.isFinite(edit.unitCost) && edit.unitCost >= 0
+        ? edit.unitCost
+        : null;
+    sku.avgUnitCost =
+      rawBucket.costUnitCount > 0
+        ? Math.round((rawBucket.costWeightedSum / rawBucket.costUnitCount) * 10000) / 10000
+        : manualCost;
+    sku.stockValue = sku.avgUnitCost != null ? round2(inStock * sku.avgUnitCost) : null;
+
+    sku.status =
+      oldStockSold > 0
+        ? 'oversold'
+        : inStock === 0
+          ? 'sold_out'
+          : inStock <= lowThreshold
+            ? 'low'
+            : 'in_stock';
+  }
+
+  for (const sm of saleMatches) {
+    if (sm.matchedSkuKey && skuByKey.has(sm.matchedSkuKey)) {
+      const target = skuByKey.get(sm.matchedSkuKey)!;
+      sm.matchedSkuLabel = skuDisplayLabel(target.productName, target.sizeLabel);
+      sm.skuInStock = target.inStock;
+    }
+  }
+
+  prelimSkus.sort(
+    (a, b) => a.productName.localeCompare(b.productName) || a.sizeLabel.localeCompare(b.sizeLabel),
+  );
+  saleMatches.sort((a, b) => b.unitsSold - a.unitsSold);
+
+  const totalPurchasedUnits = round2(prelimSkus.reduce((a, s) => a + s.bought, 0));
+  const totalOpeningUnits = round2(prelimSkus.reduce((a, s) => a + s.opening, 0));
+  const totalAdjustmentUnits = round2(prelimSkus.reduce((a, s) => a + s.adjustment, 0));
+  const totalSoldUnits = round2(prelimSkus.reduce((a, s) => a + s.sold, 0));
+  const totalOldStockSold = round2(
+    prelimSkus.reduce((a, s) => a + s.oldStockSold, 0) +
+      saleMatches
+        .filter((m) => m.matchSource === 'ignored')
+        .reduce((a, m) => a + m.unitsSold, 0),
+  );
+  const unmatchedSoldUnits = round2(
+    saleMatches
+      .filter((m) => m.matchSource === 'unmatched')
+      .reduce((a, m) => a + m.unitsSold, 0),
+  );
+  const totalInStockUnits = round2(prelimSkus.reduce((a, s) => a + s.inStock, 0));
+  const totalStockValue = round2(prelimSkus.reduce((a, s) => a + (s.stockValue || 0), 0));
+
+  return {
+    skus: prelimSkus,
+    saleMatches,
+    totals: {
+      uniqueSkus: prelimSkus.length,
+      purchaseLineCount: purchaseDetails.length,
+      totalPurchasedUnits,
+      totalOpeningUnits,
+      totalAdjustmentUnits,
+      totalSoldUnits,
+      totalOldStockSold,
+      unmatchedSoldUnits,
+      totalInStockUnits,
+      totalStockValue,
+      soldOutCount: prelimSkus.filter((s) => s.status === 'sold_out').length,
+      lowStockCount: prelimSkus.filter((s) => s.status === 'low').length,
+      oversoldCount: prelimSkus.filter((s) => s.status === 'oversold').length,
+      unmatchedSaleProducts: saleMatches.filter((m) => m.matchSource === 'unmatched').length,
+    },
+  };
+}
+
+/**
+ * Builds the fresh VendingWorkspaceData for a new period after archiving:
+ * - Clears monthly sales & purchase files
+ * - Preserves product/SKU mappings & raw item name/size overrides
+ * - Carries forward ending In Stock (> 0) as the new month's Opening balance
+ */
+export function buildCarryForwardVendingState(params: {
+  receipts: Array<Omit<ReceiptRecord, 'blobs' | 'full'>>;
+  filePurchases: PurchaseLine[];
+  sales: VendingSaleRow[];
+  mappings: Record<string, string>;
+  stockEdits: Record<string, VendingStockEdit>;
+  products?: CatalogProduct[];
+}): {
+  vending: VendingWorkspaceData;
+  carriedSkuCount: number;
+  carriedTotalUnits: number;
+} {
+  const { receipts, filePurchases, sales, mappings, stockEdits, products = [] } = params;
+  const reconciled = computeStockReconciliation({
+    receipts,
+    filePurchases,
+    sales,
+    mappings,
+    stockEdits,
+    products,
+  });
+
+  const nextStockEdits: Record<string, VendingStockEdit> = {};
+
+  // Retain __raw__:* product/size naming rules
+  for (const [k, v] of Object.entries(stockEdits || {})) {
+    if (k.startsWith(RAW_OVERRIDE_PREFIX) && v && typeof v === 'object') {
+      nextStockEdits[k] = {
+        productOverride: v.productOverride,
+        sizeOverride: v.sizeOverride,
+      };
+    }
+  }
+
+  let carriedSkuCount = 0;
+  let carriedTotalUnits = 0;
+
+  for (const sku of reconciled.skus) {
+    if (sku.inStock <= 0) continue;
+    const prevEdit = stockEdits?.[sku.skuKey];
+    const unitCost =
+      sku.avgUnitCost != null
+        ? sku.avgUnitCost
+        : typeof prevEdit?.unitCost === 'number' &&
+            Number.isFinite(prevEdit.unitCost) &&
+            prevEdit.unitCost >= 0
+          ? prevEdit.unitCost
+          : undefined;
+
+    nextStockEdits[sku.skuKey] = {
+      ...(sku.catalogProductId ? { catalogProductId: sku.catalogProductId } : {}),
+      productName: sku.productName,
+      sizeLabel: sku.sizeLabel,
+      opening: sku.inStock,
+      carriedOpening: sku.inStock,
+      adjustment: 0,
+      ...(unitCost != null ? { unitCost } : {}),
+    };
+    carriedSkuCount += 1;
+    carriedTotalUnits = round2(carriedTotalUnits + sku.inStock);
+  }
+
+  const nextMappings: Record<string, string> = {};
+  for (const [k, v] of Object.entries(mappings || {})) {
+    if (typeof v === 'string' && v) {
+      nextMappings[k] = v;
+    }
+  }
+
+  return {
+    vending: {
+      sales: [],
+      filePurchases: [],
+      mappings: nextMappings,
+      stockEdits: nextStockEdits,
+    },
+    carriedSkuCount,
+    carriedTotalUnits,
+  };
+}
+
+/**
+ * When viewing cumulative "Active + Archived" batches together, strip out carriedOpening
+ * portions that came from rolling an archive's ending stock into the next period so
+ * receipts & sales across archives + active aren't double-counted.
+ */
+export function mergeStockEditsForAllScope(
+  archivedStockEditsList: Array<Record<string, VendingStockEdit> | undefined>,
+  activeStockEdits: Record<string, VendingStockEdit> | undefined,
+): Record<string, VendingStockEdit> {
+  const merged: Record<string, VendingStockEdit> = {};
+
+  // Oldest-to-newest archives first
+  archivedStockEditsList.forEach((edits) => {
+    if (!edits || typeof edits !== 'object') return;
+    for (const [k, v] of Object.entries(edits)) {
+      if (!v || typeof v !== 'object') continue;
+      if (k.startsWith(RAW_OVERRIDE_PREFIX)) {
+        merged[k] = { ...merged[k], ...v };
+        continue;
+      }
+      const prev = merged[k];
+      if (!prev) {
+        merged[k] = {
+          ...v,
+          opening:
+            typeof v.opening === 'number'
+              ? round2(v.opening - (typeof v.carriedOpening === 'number' ? v.carriedOpening : 0))
+              : v.opening,
+          adjustment: typeof v.adjustment === 'number' ? v.adjustment : 0,
+        };
+      } else {
+        const extraOpening =
+          typeof v.opening === 'number'
+            ? round2(v.opening - (typeof v.carriedOpening === 'number' ? v.carriedOpening : 0))
+            : 0;
+        merged[k] = {
+          ...prev,
+          ...v,
+          opening: round2((prev.opening || 0) + extraOpening),
+          adjustment: round2((prev.adjustment || 0) + (typeof v.adjustment === 'number' ? v.adjustment : 0)),
+        };
+      }
+    }
+  });
+
+  if (activeStockEdits && typeof activeStockEdits === 'object') {
+    for (const [k, v] of Object.entries(activeStockEdits)) {
+      if (!v || typeof v !== 'object') continue;
+      if (k.startsWith(RAW_OVERRIDE_PREFIX)) {
+        merged[k] = { ...merged[k], ...v };
+        continue;
+      }
+      const prev = merged[k];
+      const deltaOpening =
+        typeof v.opening === 'number'
+          ? round2(v.opening - (typeof v.carriedOpening === 'number' ? v.carriedOpening : 0))
+          : 0;
+      if (!prev) {
+        merged[k] = {
+          ...v,
+          opening: deltaOpening,
+          adjustment: typeof v.adjustment === 'number' ? v.adjustment : 0,
+        };
+      } else {
+        merged[k] = {
+          ...prev,
+          ...v,
+          opening: round2((prev.opening || 0) + deltaOpening),
+          adjustment: round2((prev.adjustment || 0) + (typeof v.adjustment === 'number' ? v.adjustment : 0)),
+        };
+      }
+    }
+  }
+
+  return merged;
+}
+

@@ -1,0 +1,1630 @@
+﻿
+===== FILE: src/components/ItemBreakdownModal.tsx =====
+import React, { useMemo, useState } from 'react';
+import { CheckCircle2, AlertTriangle, Plus, Sparkles, Trash2, X, Copy } from 'lucide-react';
+import type {
+  CatalogProduct,
+  ReceiptItem,
+  ReceiptItemBreakdown,
+  ReceiptRecord,
+} from '../types/app';
+import { CatalogProductPicker } from './CatalogProductPicker';
+import {
+  breakdownAllocatedUnits,
+  breakdownTargetUnits,
+  costPerUnit,
+  fmtCost,
+  fmtUnits,
+  hasBreakdown,
+  suggestBreakdownRows,
+} from '../services/receiptLogic';
+import { computeReceiptPaidLineAmounts, extractSizeWeight } from '../services/stockLogic';
+import { fmtMoney, round2 } from '../services/storage';
+
+interface ItemBreakdownModalProps {
+  receipt: ReceiptRecord;
+  item: ReceiptItem;
+  itemIdx: number;
+  allReceipts: ReceiptRecord[];
+  products?: CatalogProduct[];
+  currency: string;
+  onSave: (nextBreakdown: ReceiptItemBreakdown[] | undefined) => void;
+  onClose: () => void;
+}
+
+function distributeUnits(total: number, count: number): number[] {
+  if (count <= 0) return [];
+  if (total <= 0) return Array(count).fill(0);
+  if (Number.isInteger(total)) {
+    const base = Math.floor(total / count);
+    const rem = total - base * count;
+    return Array.from({ length: count }, (_, i) => base + (i < rem ? 1 : 0));
+  }
+  const each = round2(total / count);
+  const arr = Array(count).fill(each);
+  const diff = round2(total - arr.reduce((a, b) => a + b, 0));
+  arr[0] = round2(arr[0] + diff);
+  return arr;
+}
+
+export const ItemBreakdownModal: React.FC<ItemBreakdownModalProps> = ({
+  receipt,
+  item,
+  itemIdx,
+  allReceipts,
+  products = [],
+  currency,
+  onSave,
+  onClose,
+}) => {
+  const targetUnits = breakdownTargetUnits(item);
+  const parentSize = extractSizeWeight(item.name, item.desc);
+  const defaultSize =
+    (item.size || '').trim() ||
+    (parentSize.sizeKey !== 'STANDARD' ? parentSize.sizeLabel : '');
+  const paidAmtRaw = computeReceiptPaidLineAmounts(receipt)[itemIdx] ?? null;
+  const unitCost = costPerUnit(item, paidAmtRaw);
+  const lineAmount = paidAmtRaw != null ? round2(paidAmtRaw) : null;
+
+  const [rows, setRows] = useState<ReceiptItemBreakdown[]>(() => {
+    if (hasBreakdown(item) && item.breakdown) {
+      return item.breakdown.map((b) => ({
+        catalogProductId: b.catalogProductId ?? undefined,
+        name: b.name,
+        variant: b.variant || '',
+        size: b.size ?? defaultSize,
+        units: b.units,
+      }));
+    }
+    return suggestBreakdownRows(item.name, targetUnits, defaultSize);
+  });
+
+  // Collect known product names for autocomplete suggestions
+  const suggestedNames = useMemo(() => {
+    const set = new Set<string>();
+    allReceipts.forEach((r) => {
+      (r.items || []).forEach((it) => {
+        if (it.name?.trim() && !hasBreakdown(it)) set.add(it.name.trim());
+        (it.breakdown || []).forEach((b) => {
+          if (b.name?.trim()) set.add(b.name.trim());
+        });
+      });
+    });
+    return [...set].sort();
+  }, [allReceipts]);
+
+  // Look for a previous receipt item with the exact same name that already has a breakdown
+  const previousTemplate = useMemo(() => {
+    const targetName = item.name.trim().toLowerCase();
+    if (!targetName) return null;
+    for (const r of allReceipts) {
+      for (let ix = 0; ix < (r.items || []).length; ix++) {
+        if (r.id === receipt.id && ix === itemIdx) continue;
+        const other = r.items[ix];
+        if (
+          other.name.trim().toLowerCase() === targetName &&
+          hasBreakdown(other) &&
+          other.breakdown
+        ) {
+          return other.breakdown;
+        }
+      }
+    }
+    return null;
+  }, [allReceipts, item.name, receipt.id, itemIdx]);
+
+  const allocated = breakdownAllocatedUnits(rows);
+  const remaining = round2(targetUnits - allocated);
+  const matchesTarget =
+    targetUnits > 0 ? Math.abs(remaining) <= 0.001 : allocated > 0;
+  const allNamed =
+    rows.length > 0 &&
+    rows.every((r) => r.name.trim() !== '' && Number.isFinite(r.units) && r.units > 0);
+  const canSave = allNamed && matchesTarget;
+
+  const handleAddRow = () => {
+    const nextUnits = remaining > 0 ? remaining : 0;
+    setRows((prev) => [
+      ...prev,
+      {
+        name: prev[0]?.name || '',
+        variant: '',
+        size: defaultSize,
+        units: nextUnits,
+      },
+    ]);
+  };
+
+  const handleSplitEvenly = () => {
+    if (!rows.length) return;
+    const dist = distributeUnits(targetUnits, rows.length);
+    setRows((prev) => prev.map((r, i) => ({ ...r, units: dist[i] ?? 0 })));
+  };
+
+  const handleFillRemainingOnLast = () => {
+    if (!rows.length || remaining <= 0) return;
+    setRows((prev) =>
+      prev.map((r, i) =>
+        i === prev.length - 1 ? { ...r, units: round2((r.units || 0) + remaining) } : r,
+      ),
+    );
+  };
+
+  const handleApplyPrevious = () => {
+    if (!previousTemplate) return;
+    const prevSum = breakdownAllocatedUnits(previousTemplate);
+    if (prevSum > 0 && targetUnits > 0 && Math.abs(prevSum - targetUnits) > 0.001) {
+      // Scale proportionally to match current targetUnits, keeping last row exact
+      const scaled = previousTemplate.map((b) => ({
+        catalogProductId: b.catalogProductId ?? undefined,
+        name: b.name,
+        variant: b.variant || '',
+        size: b.size ?? defaultSize,
+        units: Math.max(0, Math.round((b.units / prevSum) * targetUnits)),
+      }));
+      const diff = round2(targetUnits - breakdownAllocatedUnits(scaled));
+      if (scaled.length > 0 && diff !== 0) {
+        scaled[0].units = Math.max(0, round2(scaled[0].units + diff));
+      }
+      setRows(scaled);
+    } else {
+      setRows(
+        previousTemplate.map((b) => ({
+          catalogProductId: b.catalogProductId ?? undefined,
+          name: b.name,
+          variant: b.variant || '',
+          size: b.size ?? defaultSize,
+          units: b.units,
+        })),
+      );
+    }
+  };
+
+  const handleCommit = () => {
+    if (!canSave) return;
+    const cleaned: ReceiptItemBreakdown[] = rows.map((r) => ({
+      ...(r.catalogProductId ? { catalogProductId: r.catalogProductId } : {}),
+      name: r.name.trim(),
+      variant: r.variant?.trim() || undefined,
+      size: r.size?.trim() || undefined,
+      units: round2(r.units),
+    }));
+    onSave(cleaned);
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Item unit breakdown"
+      className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        className="oh-panel rounded-2xl w-full max-w-4xl max-h-[90vh] flex flex-col shadow-xl overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-5 py-4 border-b border-[var(--line)] flex items-start justify-between gap-3">
+          <div>
+            <h3 className="font-display text-base font-semibold">
+              Receipt Item Breakdown (Variant / Flavour / Size)
+            </h3>
+            <p className="text-xs text-[var(--muted)] mt-0.5">
+              Split bulk or assorted receipt items into exact product names, colours/flavours, and weights so the sum equals your receipt units.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close breakdown modal"
+            className="text-[var(--muted)] hover:text-[var(--ink)] cursor-pointer p-1"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="px-5 py-3 bg-[var(--field)]/60 border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div>
+            <div className="font-semibold text-[var(--ink)]">
+              Line #{itemIdx + 1}: {item.name || '(Unnamed item)'}
+            </div>
+            <div className="text-[var(--muted)] mt-0.5">
+              {[receipt.d.supplier || receipt.name, receipt.d.date || 'No date']
+                .filter(Boolean)
+                .join(' Â· ')}
+              {item.brand ? ` Â· Brand: ${item.brand}` : ''}
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-4 tabular-nums">
+            <div>
+              <div className="text-[10px] uppercase tracking-wider text-[var(--muted)]">
+                Target Units
+              </div>
+              <div className="font-bold text-sm text-[var(--accent)]">
+                {fmtUnits(targetUnits) || '0'} unit(s)
+                {item.qty != null && item.pack != null && (
+                  <span className="font-normal text-[11px] text-[var(--muted)] ml-1">
+                    ({item.qty}Ã—{item.pack})
+                  </span>
+                )}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] uppercase tracking-wider text-[var(--muted)]">
+                Unit Cost
+              </div>
+              <div className="font-semibold text-sm">
+                {unitCost != null ? `${currency} ${fmtCost(unitCost)}` : 'â€”'}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="px-5 py-2.5 border-b border-[var(--line)] flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setRows(suggestBreakdownRows(item.name, targetUnits, defaultSize))}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg oh-btn-alt text-xs cursor-pointer"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-[var(--accent)]" />
+            <span>Auto-suggest split</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleSplitEvenly}
+            disabled={rows.length === 0 || targetUnits <= 0}
+            className="px-2.5 py-1 rounded-lg oh-btn-alt text-xs cursor-pointer disabled:opacity-50"
+          >
+            Split evenly
+          </button>
+          {previousTemplate && (
+            <button
+              type="button"
+              onClick={handleApplyPrevious}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg oh-btn-alt text-xs cursor-pointer"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              <span>Copy previous split</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleAddRow}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg oh-btn-primary text-xs cursor-pointer ml-auto"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Add product row</span>
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-5">
+          {targetUnits <= 0 && (
+            <div className="mb-3 rounded-lg border border-[var(--warn)] bg-[var(--warnbg)] px-3 py-2 text-xs text-[var(--warn)]">
+              Tip: Set <b>Qty</b> and <b>Units/pack</b> on the receipt line first so the breakdown validates against the exact receipt total.
+            </div>
+          )}
+
+          <datalist id="breakdown-product-suggestions">
+            {suggestedNames.map((n) => (
+              <option key={n} value={n} />
+            ))}
+          </datalist>
+
+          <div className="border border-[var(--line)] rounded-xl overflow-hidden">
+            <table className="w-full text-xs border-collapse tabular-nums">
+              <thead className="bg-[var(--field)] text-[var(--muted)] text-left">
+                <tr>
+                  <th className="py-2 px-2.5">#</th>
+                  {products.length > 0 && (
+                    <th className="py-2 px-2.5">Catalog Product</th>
+                  )}
+                  <th className="py-2 px-2.5">Product Name</th>
+                  <th className="py-2 px-2.5">Colour / Flavour</th>
+                  <th className="py-2 px-2.5">Weight / Size</th>
+                  <th className="py-2 px-2.5 text-right">Units</th>
+                  <th className="py-2 px-2.5 text-right">Est. Amt</th>
+                  <th className="py-2 px-2.5 w-9"></th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((row, idx) => {
+                  const estAmt =
+                    lineAmount != null && targetUnits > 0
+                      ? round2((lineAmount * (row.units || 0)) / targetUnits)
+                      : unitCost != null
+                        ? round2(unitCost * (row.units || 0))
+                        : null;
+                  return (
+                    <tr key={idx} className="border-t border-[var(--line)]">
+                      <td className="py-1.5 px-2.5 text-[var(--muted)]">{idx + 1}</td>
+                      {products.length > 0 && (
+                        <td className="py-1.5 px-1.5 min-w-[180px]">
+                          <CatalogProductPicker
+                            products={products}
+                            selectedId={row.catalogProductId ?? null}
+                            queryHint={row.name || item.name}
+                            placeholder="Link catalogâ€¦"
+                            compact
+                            onSelect={(picked) => {
+                              setRows((prev) =>
+                                prev.map((x, i) => {
+                                  if (i !== idx) return x;
+                                  if (!picked) {
+                                    return { ...x, catalogProductId: undefined };
+                                  }
+                                  return {
+                                    ...x,
+                                    catalogProductId: picked.id,
+                                    name: picked.name,
+                                    size:
+                                      picked.sizeLabel &&
+                                      picked.sizeLabel.toLowerCase() !== 'standard'
+                                        ? picked.sizeLabel
+                                        : x.size,
+                                  };
+                                }),
+                              );
+                            }}
+                          />
+                        </td>
+                      )}
+                      <td className="py-1.5 px-1.5">
+                        <input
+                          type="text"
+                          list="breakdown-product-suggestions"
+                          value={row.name}
+                          placeholder="e.g. F&N Orange, Mi-Mi"
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setRows((prev) =>
+                              prev.map((x, i) => (i === idx ? { ...x, name: val } : x)),
+                            );
+                          }}
+                          className="w-full min-w-[150px] px-2 py-1 rounded oh-field text-xs"
+                        />
+                      </td>
+                      <td className="py-1.5 px-1.5">
+                        <input
+                          type="text"
+                          value={row.variant || ''}
+                          placeholder="e.g. Orange, Red (opt.)"
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setRows((prev) =>
+                              prev.map((x, i) => (i === idx ? { ...x, variant: val } : x)),
+                            );
+                          }}
+                          className="w-full min-w-[120px] px-2 py-1 rounded oh-field text-xs"
+                        />
+                      </td>
+                      <td className="py-1.5 px-1.5">
+                        <input
+                          type="text"
+                          value={row.size || ''}
+                          placeholder={defaultSize || 'e.g. 325ml, 18g'}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setRows((prev) =>
+                              prev.map((x, i) => (i === idx ? { ...x, size: val } : x)),
+                            );
+                          }}
+                          className="w-24 px-2 py-1 rounded oh-field text-xs"
+                        />
+                      </td>
+                      <td className="py-1.5 px-1.5 text-right">
+                        <input
+                          type="number"
+                          min="0"
+                          step="any"
+                          value={row.units === 0 ? '0' : row.units || ''}
+                          onChange={(e) => {
+                            const n = parseFloat(e.target.value);
+                            setRows((prev) =>
+                              prev.map((x, i) =>
+                                i === idx
+                                  ? { ...x, units: Number.isFinite(n) && n >= 0 ? n : 0 }
+                                  : x,
+                              ),
+                            );
+                          }}
+                          className="w-20 px-2 py-1 rounded oh-field text-xs text-right font-semibold"
+                        />
+                      </td>
+                      <td className="py-1.5 px-2.5 text-right text-[var(--muted)]">
+                        {estAmt != null ? fmtMoney(estAmt) : 'â€”'}
+                      </td>
+                      <td className="py-1.5 px-1.5 text-center">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRows((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          disabled={rows.length <= 1}
+                          title="Remove row"
+                          className="p-1 rounded text-[var(--bad)] hover:bg-[var(--badbg)] cursor-pointer disabled:opacity-30"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div className="px-5 py-3.5 border-t border-[var(--line)] bg-[var(--field)]/40 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {matchesTarget ? (
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--ok)]">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>
+                  Allocated {fmtUnits(allocated)} / {fmtUnits(targetUnits)} units (balanced)
+                </span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--warn)]">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>
+                  Allocated {fmtUnits(allocated)} / {fmtUnits(targetUnits)} units Â·{' '}
+                  {remaining > 0
+                    ? `${fmtUnits(remaining)} remaining`
+                    : `${fmtUnits(Math.abs(remaining))} over target`}
+                </span>
+              </span>
+            )}
+            {remaining > 0 && rows.length > 0 && (
+              <button
+                type="button"
+                onClick={handleFillRemainingOnLast}
+                className="px-2 py-0.5 rounded border border-[var(--accent)] text-[var(--accent)] text-[11px] cursor-pointer"
+              >
+                +{fmtUnits(remaining)} to last row
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            {hasBreakdown(item) && (
+              <button
+                type="button"
+                onClick={() => onSave(undefined)}
+                className="px-3 py-1.5 rounded-lg oh-btn-danger text-xs cursor-pointer"
+              >
+                Clear breakdown
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-3.5 py-1.5 rounded-lg oh-btn-alt text-xs cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={!canSave}
+              onClick={handleCommit}
+              className="px-3.5 py-1.5 rounded-lg oh-btn-primary text-xs cursor-pointer disabled:opacity-50"
+            >
+              Save breakdown
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+===== FILE: src/components/LoginGate.tsx =====
+import React, { useState } from 'react';
+import { Database, Laptop, Lock, Moon, ShieldCheck, Sun, UserPlus } from 'lucide-react';
+import type { AccentTheme, ThemeMode } from '../types/app';
+import type { BackendMode } from '../services/runtimeMode';
+
+interface LoginGateProps {
+  appName?: string;
+  theme: ThemeMode;
+  accentTheme: AccentTheme;
+  themeEnabled: boolean;
+  logoSrc: string;
+  envLabel: string;
+  authError: string | null;
+  backendMode: BackendMode;
+  standaloneForced: boolean;
+  localInitialized: boolean;
+  localDbPath: string;
+  onCycleTheme: () => void;
+  onToggleAccentTheme: () => void;
+  onSwitchBackendMode: (mode: BackendMode) => void;
+  onGoogleLogin: () => Promise<string | null>;
+  onLocalSetupAdmin: (input: {
+    username: string;
+    name: string;
+    password: string;
+  }) => Promise<string | null>;
+  onLocalLogin: (input: { username: string; password: string }) => Promise<string | null>;
+  onLocalRegister: (input: {
+    username: string;
+    name: string;
+    password: string;
+  }) => Promise<string | null>;
+}
+
+export const LoginGate: React.FC<LoginGateProps> = ({
+  appName,
+  theme,
+  accentTheme,
+  themeEnabled,
+  logoSrc,
+  envLabel,
+  authError,
+  backendMode,
+  standaloneForced,
+  localInitialized,
+  localDbPath,
+  onCycleTheme,
+  onToggleAccentTheme,
+  onSwitchBackendMode,
+  onGoogleLogin,
+  onLocalSetupAdmin,
+  onLocalLogin,
+  onLocalRegister,
+}) => {
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  // Local auth form state
+  const [localAuthTab, setLocalAuthTab] = useState<'login' | 'register'>('login');
+  const [username, setUsername] = useState('');
+  const [displayName, setDisplayName] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirmPw, setConfirmPw] = useState('');
+
+  const displayAppName = (appName || '').trim() || 'Office Paperwork Helper';
+  const brandInitials =
+    displayAppName
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((w) => w[0])
+      .join('')
+      .toUpperCase() || 'OP';
+
+  const ThemeIcon = theme === 'dark' ? Moon : theme === 'light' ? Sun : Laptop;
+  const themeLabel =
+    theme === 'dark' ? 'Dark' : theme === 'light' ? 'Light' : 'System';
+  const isKomas = accentTheme === 'komas';
+
+  const error = localError || authError;
+
+  const handleGoogleSignIn = async () => {
+    setLocalError(null);
+    setSubmitting(true);
+    try {
+      const err = await onGoogleLogin();
+      if (err) setLocalError(err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleLocalSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLocalError(null);
+
+    if (!localInitialized) {
+      if (password !== confirmPw) {
+        setLocalError('Passwords do not match.');
+        return;
+      }
+      setSubmitting(true);
+      try {
+        const err = await onLocalSetupAdmin({
+          username,
+          name: displayName || username,
+          password,
+        });
+        if (err) setLocalError(err);
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    if (localAuthTab === 'register') {
+      if (password !== confirmPw) {
+        setLocalError('Passwords do not match.');
+        return;
+      }
+      setSubmitting(true);
+      try {
+        const err = await onLocalRegister({
+          username,
+          name: displayName || username,
+          password,
+        });
+        if (err) setLocalError(err);
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const err = await onLocalLogin({ username, password });
+      if (err) setLocalError(err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const isLocal = backendMode === 'local';
+
+  return (
+    <div
+      className="min-h-screen flex flex-col justify-between p-5"
+      style={{
+        background:
+          'radial-gradient(900px 500px at 10% -10%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 60%), radial-gradient(700px 460px at 95% 110%, color-mix(in srgb, var(--accent2) 16%, transparent), transparent 60%), var(--bg)',
+      }}
+    >
+      <header className="max-w-5xl w-full mx-auto flex items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
+          {logoSrc ? (
+            <div className="w-8 h-8 rounded-lg bg-white border border-[var(--line)] flex items-center justify-center overflow-hidden p-0.5 shadow-sm">
+              <img
+                src={logoSrc}
+                alt="Workspace logo"
+                referrerPolicy="no-referrer"
+                className="max-w-full max-h-full object-contain"
+              />
+            </div>
+          ) : (
+            <div className="w-8 h-8 rounded-lg oh-header-grad flex items-center justify-center font-bold text-sm shadow-sm">
+              {brandInitials}
+            </div>
+          )}
+          <span className="font-display font-semibold text-base tracking-tight">
+            {displayAppName}
+          </span>
+          {envLabel.trim() && (
+            <span className="text-xs text-[var(--muted)] border-l border-[var(--line)] pl-3">
+              {envLabel.trim()}
+            </span>
+          )}
+        </div>
+        {themeEnabled && (
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onToggleAccentTheme}
+              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-[var(--line)] bg-[var(--panel)] text-[var(--ink)] text-xs font-medium hover:border-[var(--accent)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              aria-label="Switch color theme between Emerald and Komas Gold"
+            >
+              <span
+                aria-hidden="true"
+                className={`w-3.5 h-3.5 rounded-sm shrink-0 border border-black/15 ${
+                  isKomas ? 'oh-swatch-komas' : 'oh-swatch-emerald'
+                }`}
+              />
+              <span>{isKomas ? 'Komas Gold' : 'Emerald'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onCycleTheme}
+              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-[var(--line)] bg-[var(--panel)] text-[var(--ink)] text-xs font-medium hover:border-[var(--accent)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              aria-label="Switch light, dark, or system theme"
+            >
+              <ThemeIcon className="w-3.5 h-3.5" />
+              <span>Theme: {themeLabel}</span>
+            </button>
+          </div>
+        )}
+      </header>
+
+      <main className="max-w-5xl w-full mx-auto my-6 rounded-2xl overflow-hidden oh-panel grid grid-cols-1 md:grid-cols-[1.08fr_1fr]">
+        <div className="oh-header-grad oh-header-hero p-8 md:p-10 flex flex-col justify-between relative overflow-hidden">
+          <div>
+            <div className="inline-flex items-center gap-2 text-xs font-medium bg-white/15 border border-white/20 px-3 py-1 rounded-md">
+              <Lock className="w-3.5 h-3.5" />
+              <span>
+                {isLocal
+                  ? 'Standalone Localhost Â· SQLite Offline'
+                  : 'Protected Workspace Â· RBAC & Audit'}
+              </span>
+            </div>
+            <h1 className="font-display text-2xl md:text-3xl font-bold tracking-tight mt-5 mb-3 text-balance leading-tight">
+              Sign in to your back-office workspace
+            </h1>
+            <p className="text-sm text-white/90 leading-relaxed max-w-md">
+              Process supplier receipts, bank statements, vending machine sales, and payment reconciliations with role-based permissions and a synchronized workspace audit trail.
+            </p>
+            <ul className="mt-7 space-y-3 text-sm">
+              <li className="bg-white/10 border border-white/15 rounded-xl p-3">
+                <div className="font-semibold">Role-Based Access Control</div>
+                <div className="text-xs text-white/85 mt-0.5">
+                  RACI &amp; RBAC menus tailored for Super Admin, Admin, Manager, Staff and Auditor roles.
+                </div>
+              </li>
+              <li className="bg-white/10 border border-white/15 rounded-xl p-3">
+                <div className="font-semibold">
+                  {isLocal ? 'Built-in Local SQL Database' : 'Shared Cloud Workspace'}
+                </div>
+                <div className="text-xs text-white/85 mt-0.5">
+                  {isLocal
+                    ? 'Runs directly on localhost with an embedded SQLite databaseâ€”no internet connection or external server required.'
+                    : 'Sign in from any approved computer and continue working with your shared records, branding, and logs.'}
+                </div>
+              </li>
+              <li className="bg-white/10 border border-white/15 rounded-xl p-3">
+                <div className="font-semibold">Light, Dark &amp; System Theme</div>
+                <div className="text-xs text-white/85 mt-0.5">
+                  Switch effortlessly between crisp daylight and low-glare dark mode.
+                </div>
+              </li>
+            </ul>
+          </div>
+          <p className="text-xs text-white/75 mt-8">
+            {isLocal
+              ? `Local SQLite persistence Â· ${localDbPath || 'data/workspace.db'}`
+              : 'Authenticated via Google Sign-In with centralized role governance.'}
+          </p>
+        </div>
+
+        <div className="p-8 md:p-10 flex flex-col justify-center">
+          {isLocal ? (
+            <>
+              <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--accent)] mb-1.5">
+                <Database className="w-3.5 h-3.5" />
+                <span>LOCAL STANDALONE Â· SQLITE DATABASE</span>
+              </div>
+
+              {!localInitialized ? (
+                <>
+                  <h2 className="font-display text-xl font-bold tracking-tight">
+                    First-run local setup
+                  </h2>
+                  <p className="text-sm text-[var(--muted)] mt-1 mb-5">
+                    Create your local <strong>Super Admin</strong> account to initialize the offline SQLite workspace.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <h2 className="font-display text-xl font-bold tracking-tight">
+                    {localAuthTab === 'login' ? 'Sign in locally' : 'Create team account'}
+                  </h2>
+                  <p className="text-sm text-[var(--muted)] mt-1 mb-4">
+                    {localAuthTab === 'login'
+                      ? 'Sign in with your local workspace username and password.'
+                      : 'New accounts start as Guest (View-Only) until approved by an Admin.'}
+                  </p>
+                  <div className="flex gap-1 p-1 rounded-lg bg-[var(--field)] border border-[var(--line)] mb-4">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLocalAuthTab('login');
+                        setLocalError(null);
+                      }}
+                      className={`flex-1 py-1.5 text-xs font-semibold rounded-md cursor-pointer transition-colors ${
+                        localAuthTab === 'login'
+                          ? 'bg-[var(--panel)] text-[var(--ink)] shadow-sm'
+                          : 'text-[var(--muted)] hover:text-[var(--ink)]'
+                      }`}
+                    >
+                      Sign in
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLocalAuthTab('register');
+                        setLocalError(null);
+                      }}
+                      className={`flex-1 py-1.5 text-xs font-semibold rounded-md cursor-pointer transition-colors inline-flex items-center justify-center gap-1.5 ${
+                        localAuthTab === 'register'
+                          ? 'bg-[var(--panel)] text-[var(--ink)] shadow-sm'
+                          : 'text-[var(--muted)] hover:text-[var(--ink)]'
+                      }`}
+                    >
+                      <UserPlus className="w-3.5 h-3.5" />
+                      <span>Register</span>
+                    </button>
+                  </div>
+                </>
+              )}
+
+              {error && (
+                <div
+                  role="alert"
+                  className="mb-4 p-3 rounded-lg text-sm border border-[var(--bad)] bg-[var(--badbg)] text-[var(--bad)]"
+                >
+                  {error}
+                </div>
+              )}
+
+              <form onSubmit={handleLocalSubmit} className="space-y-3">
+                <div>
+                  <label
+                    htmlFor="loc-user"
+                    className="block text-xs font-semibold text-[var(--muted)] mb-1"
+                  >
+                    Username
+                  </label>
+                  <input
+                    id="loc-user"
+                    type="text"
+                    required
+                    autoComplete="username"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    placeholder="e.g. admin or ali"
+                    className="w-full px-3 py-2 rounded-lg oh-field text-sm"
+                  />
+                </div>
+
+                {(!localInitialized || localAuthTab === 'register') && (
+                  <div>
+                    <label
+                      htmlFor="loc-name"
+                      className="block text-xs font-semibold text-[var(--muted)] mb-1"
+                    >
+                      Display name
+                    </label>
+                    <input
+                      id="loc-name"
+                      type="text"
+                      value={displayName}
+                      onChange={(e) => setDisplayName(e.target.value)}
+                      placeholder="e.g. Ahmad / Store Manager"
+                      className="w-full px-3 py-2 rounded-lg oh-field text-sm"
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <label
+                    htmlFor="loc-pw"
+                    className="block text-xs font-semibold text-[var(--muted)] mb-1"
+                  >
+                    Password (min 6 characters)
+                  </label>
+                  <input
+                    id="loc-pw"
+                    type="password"
+                    required
+                    minLength={6}
+                    autoComplete={
+                      !localInitialized || localAuthTab === 'register'
+                        ? 'new-password'
+                        : 'current-password'
+                    }
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Enter password"
+                    className="w-full px-3 py-2 rounded-lg oh-field text-sm"
+                  />
+                </div>
+
+                {(!localInitialized || localAuthTab === 'register') && (
+                  <div>
+                    <label
+                      htmlFor="loc-pw2"
+                      className="block text-xs font-semibold text-[var(--muted)] mb-1"
+                    >
+                      Confirm password
+                    </label>
+                    <input
+                      id="loc-pw2"
+                      type="password"
+                      required
+                      minLength={6}
+                      autoComplete="new-password"
+                      value={confirmPw}
+                      onChange={(e) => setConfirmPw(e.target.value)}
+                      placeholder="Re-enter password"
+                      className="w-full px-3 py-2 rounded-lg oh-field text-sm"
+                    />
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="w-full py-2.5 px-4 rounded-xl oh-btn-primary text-sm font-semibold cursor-pointer disabled:opacity-60"
+                >
+                  {submitting
+                    ? 'Please waitâ€¦'
+                    : !localInitialized
+                      ? 'Create Super Admin & Enter'
+                      : localAuthTab === 'register'
+                        ? 'Create Account'
+                        : 'Sign in'}
+                </button>
+              </form>
+
+              {!standaloneForced && (
+                <div className="mt-5 pt-4 border-t border-[var(--line)] text-center">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLocalError(null);
+                      onSwitchBackendMode('firebase');
+                    }}
+                    className="text-xs text-[var(--accent)] hover:underline cursor-pointer"
+                  >
+                    Switch to Google Cloud Sign-In
+                  </button>
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <h2 className="font-display text-xl font-bold tracking-tight">Welcome back</h2>
+              <p className="text-sm text-[var(--muted)] mt-1 mb-6">
+                Sign in with your Google account to access your team workspace.
+              </p>
+
+              {error && (
+                <div
+                  role="alert"
+                  className="mb-4 p-3 rounded-lg text-sm border border-[var(--bad)] bg-[var(--badbg)] text-[var(--bad)]"
+                >
+                  {error}
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={handleGoogleSignIn}
+                disabled={submitting}
+                className="w-full py-3 px-4 rounded-xl border border-[var(--line)] bg-[var(--panel)] hover:border-[var(--accent)] hover:bg-[var(--field)] text-[var(--ink)] text-sm font-semibold flex items-center justify-center gap-3 shadow-sm transition-colors cursor-pointer disabled:opacity-60"
+              >
+                <svg className="w-5 h-5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    fill="#4285F4"
+                    d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+                  />
+                  <path
+                    fill="#34A853"
+                    d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
+                  />
+                  <path
+                    fill="#FBBC05"
+                    d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
+                  />
+                  <path
+                    fill="#EA4335"
+                    d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
+                  />
+                </svg>
+                <span>{submitting ? 'Signing in with Googleâ€¦' : 'Continue with Google'}</span>
+              </button>
+
+              <div className="mt-6 rounded-xl border border-dashed border-[var(--line)] bg-[var(--field)] p-4 space-y-2">
+                <div className="text-xs font-semibold text-[var(--ink)] flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-[var(--accent)]" />
+                  <span>Team Onboarding &amp; Admin Approval</span>
+                </div>
+                <p className="text-xs text-[var(--muted)] leading-relaxed">
+                  The first person to sign in automatically becomes the <strong>Super Admin</strong>. Additional users start in <strong>Guest (View-Only)</strong> mode until an Admin approves them and assigns a role in <strong>Users &amp; Access</strong>.
+                </p>
+              </div>
+
+              <div className="mt-4 pt-3 border-t border-[var(--line)] text-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLocalError(null);
+                    onSwitchBackendMode('local');
+                  }}
+                  className="inline-flex items-center gap-1.5 text-xs text-[var(--muted)] hover:text-[var(--accent)] cursor-pointer"
+                >
+                  <Database className="w-3.5 h-3.5" />
+                  <span>Work offline on this PC? Switch to Local SQLite Mode</span>
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </main>
+
+      <footer className="max-w-5xl w-full mx-auto text-center text-xs text-[var(--muted)]">
+        {displayAppName} Â· {isLocal ? 'Local SQLite Standalone Mode' : 'Google Auth, RBAC & Cloud Sync'}
+      </footer>
+    </div>
+  );
+};
+
+===== FILE: src/components/MatchTab.tsx =====
+import React, { useMemo, useState } from 'react';
+import type { BankStatementResult, ReceiptRecord } from '../types/app';
+import {
+  exportMatchExcel,
+  runPaymentMatching,
+  type MatchRunResult,
+} from '../services/matchLogic';
+import { fmtD, fmtMoney } from '../services/storage';
+import {
+  SortTh,
+  cmpDate,
+  cmpNum,
+  cmpText,
+  sortByState,
+  toggleSortState,
+  type SortState,
+} from './TableSort';
+
+interface MatchTabProps {
+  receipts: ReceiptRecord[];
+  statements: BankStatementResult[];
+  currency: string;
+  canExport: boolean;
+  onGuardExport: () => boolean;
+  onLogExport: (action: string, detail: string) => void;
+}
+
+export const MatchTab: React.FC<MatchTabProps> = ({
+  receipts,
+  statements,
+  currency,
+  canExport,
+  onGuardExport,
+  onLogExport,
+}) => {
+  const [beforeDays, setBeforeDays] = useState(3);
+  const [afterDays, setAfterDays] = useState(14);
+  const [result, setResult] = useState<MatchRunResult | null>(null);
+  const [status, setStatus] = useState('');
+  const [matchedSort, setMatchedSort] = useState<
+    SortState<'kind' | 'supplier' | 'recDate' | 'bankDate' | 'desc' | 'amount' | 'dayDiff'> | null
+  >(null);
+  const [unRecSort, setUnRecSort] = useState<SortState<'date' | 'supplier' | 'total'> | null>(null);
+  const [unDebSort, setUnDebSort] = useState<SortState<'date' | 'desc' | 'debit'> | null>(null);
+
+  const recCount = useMemo(
+    () =>
+      receipts.filter(
+        (r) =>
+          r.status !== 'reading' &&
+          r.status !== 'queued' &&
+          r.d.total != null &&
+          r.d.total > 0,
+      ).length,
+    [receipts],
+  );
+
+  const debitCount = useMemo(
+    () =>
+      statements.reduce(
+        (a, s) => a + s.txns.filter((t) => t.debit > 0).length,
+        0,
+      ),
+    [statements],
+  );
+
+  const handleRun = () => {
+    if (!recCount || !debitCount) {
+      setStatus(
+        'Load supplier receipts with totals and at least one bank statement first.',
+      );
+      setResult(null);
+      return;
+    }
+    const res = runPaymentMatching(receipts, statements, beforeDays, afterDays);
+    setResult(res);
+    setStatus(
+      `Matched ${res.matched.length} payment(s). ${res.unmatchedReceipts.length} receipt(s) and ${res.unmatchedDebits.length} bank debit(s) remain unmatched.`,
+    );
+  };
+
+  const handleExport = async () => {
+    if (!result) return;
+    if (!onGuardExport()) return;
+    const fn = await exportMatchExcel(result);
+    onLogExport('Exported payment matches (XLSX)', fn);
+  };
+
+  const sortedMatched = useMemo(
+    () =>
+      sortByState(result?.matched || [], matchedSort, {
+        kind: (a, b) => cmpText(a.kind, b.kind),
+        supplier: (a, b) =>
+          cmpText(
+            a.receipts.map((r) => r.d.supplier || r.name).join(', '),
+            b.receipts.map((r) => r.d.supplier || r.name).join(', '),
+          ),
+        recDate: (a, b) =>
+          cmpText(
+            a.receipts.map((r) => r.d.date || '').join(', '),
+            b.receipts.map((r) => r.d.date || '').join(', '),
+          ),
+        bankDate: (a, b) => cmpDate(a.bankTxn.date, b.bankTxn.date),
+        desc: (a, b) =>
+          cmpText(
+            `${a.bankTxn.mnemonic} ${a.bankTxn.details.join(' ')}`,
+            `${b.bankTxn.mnemonic} ${b.bankTxn.details.join(' ')}`,
+          ),
+        amount: (a, b) => cmpNum(a.amount, b.amount),
+        dayDiff: (a, b) => cmpNum(a.dayDiff, b.dayDiff),
+      }),
+    [result, matchedSort],
+  );
+
+  const sortedUnmatchedReceipts = useMemo(
+    () =>
+      sortByState(result?.unmatchedReceipts || [], unRecSort, {
+        date: (a, b) => cmpText(a.d.date, b.d.date),
+        supplier: (a, b) => cmpText(a.d.supplier || a.name, b.d.supplier || b.name),
+        total: (a, b) => cmpNum(a.d.total, b.d.total),
+      }),
+    [result, unRecSort],
+  );
+
+  const sortedUnmatchedDebits = useMemo(
+    () =>
+      sortByState(result?.unmatchedDebits || [], unDebSort, {
+        date: (a, b) => cmpDate(a.date, b.date),
+        desc: (a, b) =>
+          cmpText(
+            `${a.mnemonic} ${a.details.join(' ')}`,
+            `${b.mnemonic} ${b.details.join(' ')}`,
+          ),
+        debit: (a, b) => cmpNum(a.debit, b.debit),
+      }),
+    [result, unDebSort],
+  );
+
+  return (
+    <section>
+      <header className="oh-header-grad px-4 py-7">
+        <div className="max-w-[1100px] mx-auto grid grid-cols-1 md:grid-cols-[1fr_auto] gap-5 items-center">
+          <div>
+            <h1 className="font-display text-2xl font-bold tracking-tight">
+              Match receipts to bank payments
+            </h1>
+            <p className="text-sm text-white/90 mt-1">
+              Finds the bank debit that paid each supplier receipt, and what is left over on both sides.
+            </p>
+          </div>
+          <dl className="grid grid-cols-2 md:grid-cols-1 gap-2 min-w-[200px]">
+            <div className="bg-white/15 rounded-lg px-3 py-1.5">
+              <dt className="text-[11px] text-white/80">Receipts with a total</dt>
+              <dd className="text-sm font-semibold tabular-nums">{recCount}</dd>
+            </div>
+            <div className="bg-white/15 rounded-lg px-3 py-1.5">
+              <dt className="text-[11px] text-white/80">Bank debits loaded</dt>
+              <dd className="text-sm font-semibold tabular-nums">{debitCount}</dd>
+            </div>
+          </dl>
+        </div>
+      </header>
+
+      <div className="max-w-[1100px] mx-auto px-4 py-6 pb-16">
+        <p className="text-sm text-[var(--muted)] max-w-3xl mb-4">
+          This uses the receipts on the Supplier receipts tab and the statements on the Bank statements tab. A receipt matches a bank debit when the amount is the same and the payment falls inside the date window. If one payment covered several receipts from the same supplier, those are matched together.
+        </p>
+
+        <div className="oh-panel rounded-xl p-4 flex flex-wrap items-center gap-2.5 mb-4">
+          <label htmlFor="x-before" className="text-sm font-semibold">
+            Payment may come
+          </label>
+          <input
+            id="x-before"
+            type="number"
+            min={0}
+            max={120}
+            value={beforeDays}
+            onChange={(e) => setBeforeDays(Math.max(0, +e.target.value || 0))}
+            className="w-20 px-2.5 py-1.5 rounded-lg oh-field text-sm tabular-nums"
+          />
+          <span className="text-xs text-[var(--muted)]">
+            days before the receipt date, or up to
+          </span>
+          <input
+            type="number"
+            min={0}
+            max={120}
+            value={afterDays}
+            onChange={(e) => setAfterDays(Math.max(0, +e.target.value || 0))}
+            aria-label="Days after receipt date"
+            className="w-20 px-2.5 py-1.5 rounded-lg oh-field text-sm tabular-nums"
+          />
+          <span className="text-xs text-[var(--muted)]">days after it.</span>
+
+          <button
+            type="button"
+            onClick={handleRun}
+            className="px-4 py-2 rounded-lg oh-btn-primary text-sm cursor-pointer ml-auto"
+          >
+            Match now
+          </button>
+          {result && (
+            <button
+              type="button"
+              onClick={handleExport}
+              disabled={!canExport}
+              className="px-4 py-2 rounded-lg oh-btn-alt text-sm cursor-pointer"
+            >
+              Download Excel (.xlsx)
+            </button>
+          )}
+        </div>
+
+        {status && <p className="text-sm text-[var(--muted)] mb-4">{status}</p>}
+
+        {result && (
+          <div className="space-y-6">
+            <div>
+              <h2 className="font-display text-base font-semibold mb-2">
+                Matched payments ({result.matched.length})
+              </h2>
+              <div className="oh-panel rounded-xl overflow-hidden">
+                <div className="overflow-auto max-h-[380px]">
+                  <table className="w-full text-xs border-collapse tabular-nums">
+                    <thead className="sticky top-0 bg-[var(--accent2)] text-white text-left">
+                      <tr>
+                        <SortTh label="Type" colKey="kind" sort={matchedSort} onSort={(k, d) => setMatchedSort((c) => toggleSortState(c, k, d))} />
+                        <SortTh label="Supplier" colKey="supplier" sort={matchedSort} onSort={(k, d) => setMatchedSort((c) => toggleSortState(c, k, d))} />
+                        <SortTh label="Receipt date(s)" colKey="recDate" sort={matchedSort} onSort={(k, d) => setMatchedSort((c) => toggleSortState(c, k, d))} />
+                        <SortTh label="Bank date" colKey="bankDate" sort={matchedSort} onSort={(k, d) => setMatchedSort((c) => toggleSortState(c, k, d))} />
+                        <SortTh label="Bank description" colKey="desc" sort={matchedSort} onSort={(k, d) => setMatchedSort((c) => toggleSortState(c, k, d))} />
+                        <SortTh label={`Amount (${currency})`} colKey="amount" sort={matchedSort} onSort={(k, d) => setMatchedSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" />
+                        <SortTh label="Days apart" colKey="dayDiff" sort={matchedSort} onSort={(k, d) => setMatchedSort((c) => toggleSortState(c, k, d))} align="right" />
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {sortedMatched.length === 0 ? (
+                        <tr>
+                          <td colSpan={7} className="py-6 text-center text-[var(--muted)]">
+                            No matches found inside this date window.
+                          </td>
+                        </tr>
+                      ) : (
+                        sortedMatched.map((m) => (
+                          <tr key={m.id} className="border-b border-[var(--line)]">
+                            <td className="py-2 px-3 font-medium text-[var(--ok)]">
+                              {m.kind}
+                            </td>
+                            <td className="py-2 px-3">
+                              {m.receipts.map((r) => r.d.supplier || r.name).join(', ')}
+                            </td>
+                            <td className="py-2 px-3 font-mono-num">
+                              {m.receipts.map((r) => r.d.date || 'â€”').join(', ')}
+                            </td>
+                            <td className="py-2 px-3 font-mono-num">
+                              {fmtD(new Date(m.bankTxn.date))}
+                            </td>
+                            <td className="py-2 px-3">
+                              {m.bankTxn.mnemonic} {m.bankTxn.details.join(' ')}
+                            </td>
+                            <td className="py-2 px-3 text-right font-semibold">
+                              {fmtMoney(m.amount)}
+                            </td>
+                            <td className="py-2 px-3 text-right">{m.dayDiff}</td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+              <div>
+                <h2 className="font-display text-base font-semibold mb-2">
+                  Unmatched receipts ({result.unmatchedReceipts.length})
+                </h2>
+                <div className="oh-panel rounded-xl overflow-hidden">
+                  <div className="overflow-auto max-h-[340px]">
+                    <table className="w-full text-xs border-collapse tabular-nums">
+                      <thead className="sticky top-0 bg-[var(--accent2)] text-white text-left">
+                        <tr>
+                          <SortTh label="Date" colKey="date" sort={unRecSort} onSort={(k, d) => setUnRecSort((c) => toggleSortState(c, k, d))} />
+                          <SortTh label="Supplier" colKey="supplier" sort={unRecSort} onSort={(k, d) => setUnRecSort((c) => toggleSortState(c, k, d))} />
+                          <SortTh label={`Total (${currency})`} colKey="total" sort={unRecSort} onSort={(k, d) => setUnRecSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" />
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {sortedUnmatchedReceipts.length === 0 ? (
+                          <tr>
+                            <td colSpan={3} className="py-5 text-center text-[var(--muted)]">
+                              All receipts matched!
+                            </td>
+                          </tr>
+                        ) : (
+                          sortedUnmatchedReceipts.map((r) => (
+                            <tr key={r.id} className="border-b border-[var(--line)]">
+                              <td className="py-2 px-3 font-mono-num">{r.d.date || 'â€”'}</td>
+                              <td className="py-2 px-3">{r.d.supplier || r.name}</td>
+                              <td className="py-2 px-3 text-right font-semibold">
+                                {fmtMoney(r.d.total)}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <h2 className="font-display text-base font-semibold mb-2">
+                  Unmatched bank debits ({result.unmatchedDebits.length})
+                </h2>
+                <div className="oh-panel rounded-xl overflow-hidden">
+                  <div className="overflow-auto max-h-[340px]">
+                    <table className="w-full text-xs border-collapse tabular-nums">
+                      <thead className="sticky top-0 bg-[var(--accent2)] text-white text-left">
+                        <tr>
+                          <SortTh label="Date" colKey="date" sort={unDebSort} onSort={(k, d) => setUnDebSort((c) => toggleSortState(c, k, d))} />
+                          <SortTh label="Description" colKey="desc" sort={unDebSort} onSort={(k, d) => setUnDebSort((c) => toggleSortState(c, k, d))} />
+                          <SortTh label={`Debit (${currency})`} colKey="debit" sort={unDebSort} onSort={(k, d) => setUnDebSort((c) => toggleSortState(c, k, d))} defaultDir="desc" align="right" />
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {sortedUnmatchedDebits.length === 0 ? (
+                          <tr>
+                            <td colSpan={3} className="py-5 text-center text-[var(--muted)]">
+                              All debits matched!
+                            </td>
+                          </tr>
+                        ) : (
+                          sortedUnmatchedDebits.map((t, i) => (
+                            <tr key={i} className="border-b border-[var(--line)]">
+                              <td className="py-2 px-3 font-mono-num">
+                                {fmtD(new Date(t.date))}
+                              </td>
+                              <td className="py-2 px-3">
+                                {t.mnemonic} {t.details.join(' ')}
+                              </td>
+                              <td className="py-2 px-3 text-right font-semibold">
+                                {fmtMoney(t.debit)}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+};
+
+===== FILE: src/components/Modals.tsx =====
+import React, { useState } from 'react';
+import { Database, KeyRound, ShieldCheck, X } from 'lucide-react';
+import type { AccentTheme, SessionState, ThemeMode } from '../types/app';
+import { ROLE_LABELS } from '../services/auth';
+import type { BackendMode } from '../services/runtimeMode';
+
+interface ProfileModalProps {
+  session: SessionState;
+  backendMode: BackendMode;
+  theme: ThemeMode;
+  accentTheme: AccentTheme;
+  themeEnabled: boolean;
+  onChangeTheme: (mode: ThemeMode) => void;
+  onChangeAccentTheme: (accent: AccentTheme) => void;
+  onChangeLocalPassword?: (currentPassword: string, newPassword: string) => Promise<void>;
+  onClose: () => void;
+}
+
+export const ProfileModal: React.FC<ProfileModalProps> = ({
+  session,
+  backendMode,
+  theme,
+  accentTheme,
+  themeEnabled,
+  onChangeTheme,
+  onChangeAccentTheme,
+  onChangeLocalPassword,
+  onClose,
+}) => {
+  const [curPw, setCurPw] = useState('');
+  const [newPw, setNewPw] = useState('');
+  const [pwMsg, setPwMsg] = useState<{ text: string; tone: 'ok' | 'bad' } | null>(null);
+  const [savingPw, setSavingPw] = useState(false);
+
+  const handlePwSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onChangeLocalPassword) return;
+    setPwMsg(null);
+    setSavingPw(true);
+    try {
+      await onChangeLocalPassword(curPw, newPw);
+      setCurPw('');
+      setNewPw('');
+      setPwMsg({ text: 'Password updated.', tone: 'ok' });
+    } catch (err: unknown) {
+      setPwMsg({
+        text: err instanceof Error ? err.message : 'Could not update password.',
+        tone: 'bad',
+      });
+    } finally {
+      setSavingPw(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-[2px]"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="pm-title"
+    >
+      <div className="oh-panel rounded-2xl max-w-md w-full p-6 shadow-xl">
+        <div className="flex items-center justify-between gap-4 mb-1">
+          <h3 id="pm-title" className="font-display text-lg font-bold">
+            Account &amp; Preferences
+          </h3>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="p-1.5 rounded-lg text-[var(--muted)] hover:text-[var(--ink)] cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <p className="text-xs text-[var(--muted)] mb-4">
+          Signed in as <strong className="text-[var(--ink)]">{session.name}</strong> ({session.username} Â· {ROLE_LABELS[session.role]})
+        </p>
+
+        {themeEnabled && (
+          <div className="space-y-3 mb-4">
+            <div>
+              <div className="text-xs font-semibold text-[var(--muted)] mb-1.5">
+                Appearance
+              </div>
+              <div className="inline-flex border border-[var(--line)] rounded-lg overflow-hidden bg-[var(--field)]">
+                {(['light', 'dark', 'system'] as ThemeMode[]).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => onChangeTheme(m)}
+                    className={`px-3.5 py-1.5 text-xs font-medium capitalize cursor-pointer transition-colors ${
+                      theme === m
+                        ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                        : 'text-[var(--muted)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <div className="text-xs font-semibold text-[var(--muted)] mb-1.5">
+                Color Theme
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => onChangeAccentTheme('teal')}
+                  className={`flex items-center gap-2 px-3 py-2 rounded-lg border text-xs font-medium text-left cursor-pointer transition-colors ${
+                    accentTheme === 'teal'
+                      ? 'border-[var(--accent)] bg-[var(--accent)]/10 text-[var(--ink)] font-semibold'
+                      : 'border-[var(--line)] bg-[var(--field)] text-[var(--muted)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className="w-4 h-4 rounded-sm oh-swatch-emerald shrink-0 border border-black/15"
+                  />
+                  <span className="truncate">Emerald Green</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeAccentTheme('komas')}
+                  className={`flex items-center gap-2 px-3 py-2 rounded-lg border text-xs font-medium text-left cursor-pointer transition-colors ${
+                    accentTheme === 'komas'
+                      ? 'border-[var(--accent)] bg-[var(--accent)]/10 text-[var(--ink)] font-semibold'
+                      : 'border-[var(--line)] bg-[var(--field)] text-[var(--muted)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className="w-4 h-4 rounded-sm oh-swatch-komas shrink-0 border border-black/15"
+                  />
+                  <span className="truncate">Komas Â· Gold</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {backendMode === 'local' && onChangeLocalPassword && (
+          <form
+            onSubmit={handlePwSubmit}
+            className="mb-4 rounded-xl border border-[var(--line)] bg-[var(--field)] p-3.5 space-y-2.5"
+          >
+            <div className="text-xs font-semibold text-[var(--ink)] flex items-center gap-1.5">
+              <KeyRound className="w-3.5 h-3.5 text-[var(--accent)]" />
+              <span>Change Local Password</span>
+            </div>
+            <input
+              type="password"
+              required
+              value={curPw}
+              onChange={(e) => setCurPw(e.target.value)}
+              placeholder="Current password"
+              autoComplete="current-password"
+              className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--panel)] border border-[var(--line)] text-xs"
+            />
+            <input
+              type="password"
+              required
+              minLength={6}
+              value={newPw}
+              onChange={(e) => setNewPw(e.target.value)}
+              placeholder="New password (min 6 chars)"
+              autoComplete="new-password"
+              className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--panel)] border border-[var(--line)] text-xs"
+            />
+            <div className="flex items-center justify-between gap-2">
+              {pwMsg ? (
+                <span
+                  className={`text-[11px] ${
+                    pwMsg.tone === 'ok' ? 'text-[var(--ok)]' : 'text-[var(--bad)]'
+                  }`}
+                >
+                  {pwMsg.text}
+                </span>
+              ) : (
+                <span />
+              )}
+              <button
+                type="submit"
+                disabled={savingPw}
+                className="px-3 py-1 rounded-md oh-btn-alt text-xs cursor-pointer disabled:opacity-60"
+              >
+                {savingPw ? 'Updatingâ€¦' : 'Update password'}
+              </button>
+            </div>
+          </form>
+        )}
+
+        <div className="rounded-xl border border-[var(--line)] bg-[var(--field)] p-3.5 text-xs text-[var(--muted)] flex items-start gap-2.5">
+          {backendMode === 'local' ? (
+            <Database className="w-4 h-4 text-[var(--accent)] shrink-0 mt-0.5" />
+          ) : (
+            <ShieldCheck className="w-4 h-4 text-[var(--accent)] shrink-0 mt-0.5" />
+          )}
+          <div>
+            {backendMode === 'local' ? (
+              <>
+                Running in <strong>Local SQLite Standalone Mode</strong> on this PC. Workspace roles and user accounts are managed in <strong>Admin &amp; Settings â†’ Users</strong>.
+              </>
+            ) : (
+              <>
+                Authentication is managed through your Google Account. Workspace role changes and access controls are updated in <strong>Admin &amp; Settings â†’ Users</strong>.
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-end gap-2 pt-4">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-1.5 rounded-lg oh-btn-primary text-xs cursor-pointer"
+          >
+            Done
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+

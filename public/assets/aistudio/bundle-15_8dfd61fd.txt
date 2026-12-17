@@ -1,0 +1,4391 @@
+﻿
+===== FILE: src/services/stockLogic.ts =====
+import { buildXlsx, triggerDownload, type ExcelSheetSpec, type SheetCell } from './storage';
+import {
+  type StockReconciliationResult,
+  type StockStatus,
+} from './stockCore';
+
+export * from './stockCore';
+
+export const STOCK_AI_PROMPT = (
+  unmatchedSales: string[],
+  skus: { skuKey: string; label: string }[],
+) => `Match each vending machine sold product name to the closest purchased stock SKU (product + size/weight) from the list below.
+Pay close attention to product flavor/variant AND size/weight (e.g. 60g vs 12g, 240ml vs 250ml).
+If there is no clear match, return null.
+
+Sold products to match:
+${unmatchedSales.map((x, i) => `${i + 1}. ${x}`).join('\n')}
+
+Purchased stock SKUs (key => label):
+${skus.map((x, i) => `${i + 1}. "${x.skuKey}" => ${x.label}`).join('\n')}
+
+Reply with ONLY one JSON object: {"matches": {"<sold product exact string>": "<exact skuKey string or null>"}}`;
+
+export async function exportStockExcel(
+  res: StockReconciliationResult,
+  currency: string,
+  scopeLabel: string,
+): Promise<string> {
+  const stockHead: SheetCell[] = [
+    'Product',
+    'Size / Weight',
+    'Brand',
+    'Barcode / Code',
+    'Opening',
+    'Adjustment',
+    'Adjustment Note',
+    'Purchased',
+    'Available',
+    'Sold',
+    'Sold At (Machines)',
+    'From Old Stock',
+    'In Stock',
+    'Status',
+    'Counted',
+    'Variance',
+    `Avg Unit Cost (${currency})`,
+    `Stock Value (${currency})`,
+  ];
+
+  const statusText = (st: StockStatus) =>
+    st === 'in_stock'
+      ? 'In Stock'
+      : st === 'low'
+        ? 'Low Stock'
+        : st === 'sold_out'
+          ? 'Sold Out'
+          : 'Sold + Old Stock';
+
+  const stockRows: SheetCell[][] = res.skus.map((s) => [
+    s.productName,
+    s.sizeLabel,
+    s.brands.join(', '),
+    s.codes.join(', '),
+    s.opening,
+    s.adjustment,
+    s.adjustNote,
+    s.bought,
+    s.available,
+    s.sold,
+    (s.machineBreakdown || []).map((m) => `${m.machine} (${m.units})`).join(', '),
+    s.oldStockSold,
+    s.inStock,
+    statusText(s.status),
+    s.counted,
+    s.diff,
+    s.avgUnitCost ?? '',
+    s.stockValue ?? '',
+  ]);
+
+  const purchaseHead: SheetCell[] = [
+    'Stock Product',
+    'Size / Weight',
+    'Purchase Date',
+    'Supplier',
+    'Receipt No',
+    'Raw Item Name',
+    'Code',
+    'Qty',
+    'Pack',
+    'Total Units',
+    `Unit Cost (${currency})`,
+    `Amount (${currency})`,
+  ];
+
+  const purchaseRows: SheetCell[][] = [];
+  res.skus.forEach((s) => {
+    s.purchaseLines.forEach((p) => {
+      purchaseRows.push([
+        s.productName,
+        s.sizeLabel,
+        p.dateIso,
+        p.supplier,
+        p.receiptNo,
+        p.isBreakdown && p.parentRawName ? `${p.rawName} (from ${p.parentRawName})` : p.rawName,
+        p.code,
+        p.qty ?? '',
+        p.pack ?? '',
+        p.units,
+        p.unitCost ?? '',
+        p.amount ?? '',
+      ]);
+    });
+  });
+
+  const salesHead: SheetCell[] = [
+    'Sold Product (Vending)',
+    'Sold At (Machines)',
+    'Units Sold',
+    `Sales (${currency})`,
+    'Match Status',
+    'Deducted From Stock SKU',
+    'Remaining In Stock',
+  ];
+
+  const salesRows: SheetCell[][] = res.saleMatches.map((m) => [
+    m.productClean,
+    (m.machineBreakdown || []).map((x) => `${x.machine} (${x.units})`).join(', '),
+    m.unitsSold,
+    m.salesAmount,
+    m.matchSource,
+    m.matchedSkuLabel || 'Unmatched',
+    m.skuInStock ?? '',
+  ]);
+
+  const specs: ExcelSheetSpec[] = [
+    {
+      name: 'Stock Inventory',
+      rows: [stockHead, ...stockRows],
+      widths: [32, 14, 18, 18, 10, 12, 24, 12, 12, 10, 26, 14, 12, 16, 10, 10, 16, 16],
+      fmts: { 16: '#,##0.0000', 17: '#,##0.00' },
+      freeze: 1,
+      filter: stockRows.length + 1,
+    },
+    {
+      name: 'Purchase Breakdown',
+      rows: [purchaseHead, ...purchaseRows],
+      widths: [28, 14, 13, 26, 18, 34, 16, 8, 8, 12, 14, 14],
+      fmts: { 10: '#,##0.0000', 11: '#,##0.00' },
+      freeze: 1,
+    },
+    {
+      name: 'Sales Reconciliation',
+      rows: [salesHead, ...salesRows],
+      widths: [30, 26, 12, 14, 14, 34, 16],
+      fmts: { 3: '#,##0.00' },
+      freeze: 1,
+    },
+  ];
+
+  const stamp = new Date().toISOString().slice(0, 10);
+  const fn = `Stock-Inventory_${scopeLabel}_${stamp}.xlsx`.replace(/[^a-zA-Z0-9._-]+/g, '-');
+  triggerDownload(fn, await buildXlsx(specs));
+  return fn;
+}
+
+===== FILE: src/services/storage.ts =====
+import ExcelJS from 'exceljs';
+
+export const lsGet = (k: string): string | null => {
+  try {
+    return localStorage.getItem(k);
+  } catch {
+    return null;
+  }
+};
+
+export const lsSet = (k: string, v: string): void => {
+  try {
+    localStorage.setItem(k, v);
+  } catch {
+    // ignore storage quota errors
+  }
+};
+
+export const lsDel = (k: string): void => {
+  try {
+    localStorage.removeItem(k);
+  } catch {
+    // ignore
+  }
+};
+
+export const lsJson = <T,>(k: string, fallback: T): T => {
+  try {
+    const raw = lsGet(k);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+};
+
+export const fmtD = (d: Date): string =>
+  String(d.getUTCDate()).padStart(2, '0') +
+  '/' +
+  String(d.getUTCMonth() + 1).padStart(2, '0') +
+  '/' +
+  d.getUTCFullYear();
+
+export const longDate = (d: Date): string =>
+  d.toLocaleDateString('en-GB', {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  });
+
+export const longDateTime = (d: Date): string =>
+  longDate(d) +
+  ', ' +
+  d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+
+export const fmtMoney = (n: number | null | undefined): string =>
+  n == null
+    ? 'â€“'
+    : n.toLocaleString('en-MY', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      });
+
+export const round2 = (n: number): number => Math.round(n * 100) / 100;
+export const near = (a: number, b: number): boolean => Math.abs(a - b) < 0.0051;
+
+export type FormulaCell = { f: string; v: string | number | null };
+export type SheetCell = string | number | Date | null | undefined | FormulaCell;
+
+export interface ExcelSheetSpec {
+  name: string;
+  rows: SheetCell[][];
+  widths?: number[];
+  fmts?: Record<number, string>;
+  fmtFrom?: number;
+  wrap?: number[];
+  freeze?: number;
+  filter?: number;
+  totalRow?: boolean;
+  boldCol0?: boolean;
+  bold?: number[];
+  title?: number[];
+  head?: number[];
+  merges?: [number, number, number, number][];
+}
+
+export function buildCsv(rows: SheetCell[][]): string {
+  return (
+    '\uFEFF' +
+    rows
+      .map((r) =>
+        r
+          .map((c) => {
+            let val: unknown = c;
+            if (val && typeof val === 'object' && !(val instanceof Date) && 'f' in val) {
+              val = (val as FormulaCell).v;
+            }
+            if (val instanceof Date) val = fmtD(val);
+            if (val == null) val = '';
+            const s = String(val);
+            return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+          })
+          .join(','),
+      )
+      .join('\r\n')
+  );
+}
+
+function toExcelCell(v: SheetCell): ExcelJS.CellValue {
+  if (v == null || v === '') return null;
+  if (typeof v === 'object' && !(v instanceof Date) && 'f' in v) {
+    return { formula: v.f, result: v.v == null ? '' : v.v };
+  }
+  return v as ExcelJS.CellValue;
+}
+
+export const XLSX_MIME =
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+export async function buildXlsx(sheets: ExcelSheetSpec[]): Promise<Blob> {
+  const wb = new ExcelJS.Workbook();
+  wb.creator = 'Office Paperwork Helper';
+  wb.created = new Date();
+
+  for (const sp of sheets) {
+    const ws = wb.addWorksheet(sp.name, {
+      views: sp.freeze ? [{ state: 'frozen', ySplit: sp.freeze }] : [],
+    });
+    const ncol = sp.rows.reduce((a, r) => Math.max(a, r.length), 1);
+    sp.rows.forEach((r) => ws.addRow(r.map(toExcelCell)));
+    (sp.widths || []).forEach((w, i) => {
+      ws.getColumn(i + 1).width = w;
+    });
+    const fmts = sp.fmts || {};
+    Object.keys(fmts).forEach((c) => {
+      ws.eachRow((row, rn) => {
+        if (rn > (sp.fmtFrom || 1)) row.getCell(+c + 1).numFmt = fmts[+c];
+      });
+    });
+    (sp.wrap || []).forEach((c) => {
+      ws.eachRow((row, rn) => {
+        if (rn > 1) row.getCell(c + 1).alignment = { wrapText: true, vertical: 'top' };
+      });
+    });
+    if (sp.boldCol0) {
+      ws.eachRow((row) => {
+        row.getCell(1).font = { bold: true };
+      });
+    }
+    (sp.bold || []).forEach((i) => {
+      ws.getRow(i + 1).font = { bold: true };
+    });
+    if (sp.totalRow) {
+      const row = ws.getRow(ws.rowCount);
+      row.font = { bold: true };
+      row.eachCell((c) => {
+        c.border = { top: { style: 'thin' } };
+      });
+    }
+    (sp.title || []).forEach((i) => {
+      ws.getRow(i + 1).getCell(1).font = {
+        bold: true,
+        size: 14,
+        color: { argb: 'FF0A4F44' },
+      };
+    });
+    (sp.head || [0]).forEach((i) => {
+      const row = ws.getRow(i + 1);
+      row.eachCell((c) => {
+        c.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+        c.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: 'FF0A4F44' },
+        };
+        c.alignment = { vertical: 'middle', wrapText: true };
+      });
+      row.height = 22;
+    });
+    if (sp.filter) {
+      ws.autoFilter = {
+        from: { row: 1, column: 1 },
+        to: { row: sp.filter, column: ncol },
+      };
+    }
+    (sp.merges || []).forEach((m) =>
+      ws.mergeCells(m[0] + 1, m[1] + 1, m[2] + 1, m[3] + 1),
+    );
+  }
+
+  const buf = await wb.xlsx.writeBuffer();
+  return new Blob([buf], { type: XLSX_MIME });
+}
+
+export function triggerDownload(filename: string, data: Blob | string): void {
+  const blob =
+    data instanceof Blob
+      ? data
+      : new Blob([data], {
+          type: /\.csv$/i.test(filename)
+            ? 'text/csv;charset=utf-8'
+            : 'application/json;charset=utf-8',
+        });
+  const a = document.createElement('a');
+  const url = URL.createObjectURL(blob);
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => {
+    URL.revokeObjectURL(url);
+    a.remove();
+  }, 1500);
+}
+
+// Generic IndexedDB helper
+export function openStoreDb(dbName: string, storeName: string): Promise<IDBDatabase> {
+  return new Promise((res, rej) => {
+    try {
+      const rq = indexedDB.open(dbName, 1);
+      rq.onupgradeneeded = () => {
+        if (!rq.result.objectStoreNames.contains(storeName)) {
+          rq.result.createObjectStore(storeName, { keyPath: 'id' });
+        }
+      };
+      rq.onsuccess = () => res(rq.result);
+      rq.onerror = () => rej(rq.error);
+    } catch (e) {
+      rej(e);
+    }
+  });
+}
+
+export async function idbGetAll<T>(dbName: string, storeName: string): Promise<T[]> {
+  const db = await openStoreDb(dbName, storeName);
+  return new Promise((res, rej) => {
+    const tx = db.transaction(storeName, 'readonly');
+    const rq = tx.objectStore(storeName).getAll();
+    tx.oncomplete = () => res((rq.result || []) as T[]);
+    tx.onerror = () => rej(tx.error);
+  });
+}
+
+export async function idbReplaceAll<T>(
+  dbName: string,
+  storeName: string,
+  items: T[],
+): Promise<void> {
+  const db = await openStoreDb(dbName, storeName);
+  return new Promise((res, rej) => {
+    const tx = db.transaction(storeName, 'readwrite');
+    const st = tx.objectStore(storeName);
+    st.clear();
+    items.forEach((item) => st.put(item));
+    tx.oncomplete = () => res();
+    tx.onerror = () => rej(tx.error);
+  });
+}
+
+===== FILE: src/services/vendingLogic.ts =====
+import ExcelJS from 'exceljs';
+import type { PurchaseLine, ReceiptRecord, VendingSaleRow } from '../types/app';
+import {
+  buildXlsx,
+  lsGet,
+  lsJson,
+  lsSet,
+  round2,
+  triggerDownload,
+  type ExcelSheetSpec,
+  type SheetCell,
+} from './storage';
+import {
+  breakdownTargetUnits,
+  formatBreakdownProductName,
+  hasBreakdown,
+  hasItem,
+  totalUnits,
+} from './receiptLogic';
+import {
+  computeReceiptPaidLineAmounts,
+  receiptItemCostPerUnit,
+} from './stockCore';
+
+export const OLD_STOCK_MAPPING = '__OLD_STOCK__';
+
+export function cleanVendingName(name: string): string {
+  return String(name || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/[-_]+/g, ' ')
+    .toLowerCase()
+    .replace(/\b\w/g, (c) => c.toUpperCase())
+    .trim();
+}
+
+export function normKey(name: string): string {
+  return String(name || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, ' ')
+    .trim();
+}
+
+export function parseCsvMatrix(text: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQ = false;
+  const s = text.replace(/^\uFEFF/, '');
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (inQ) {
+      if (c === '"') {
+        if (s[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQ = false;
+        }
+      } else {
+        field += c;
+      }
+    } else if (c === '"') {
+      inQ = true;
+    } else if (c === ',') {
+      row.push(field.trim());
+      field = '';
+    } else if (c === '\n' || c === '\r') {
+      if (c === '\r' && s[i + 1] === '\n') i++;
+      row.push(field.trim());
+      if (row.some((x) => x !== '')) rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += c;
+    }
+  }
+  if (field !== '' || row.length) {
+    row.push(field.trim());
+    if (row.some((x) => x !== '')) rows.push(row);
+  }
+  return rows;
+}
+
+const stripQuotes = (v: unknown): string =>
+  String(v ?? '')
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '')
+    .trim();
+
+function parseDateTimeFlex(raw: string): {
+  iso: string;
+  hour: number;
+  dow: number;
+  timeStr: string;
+} | null {
+  const s = stripQuotes(raw);
+  if (!s) return null;
+  let d: Date | null = null;
+  let hasExplicitTime = false;
+  let m =
+    /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/.exec(s);
+  if (m) {
+    hasExplicitTime = Boolean(m[4]);
+    d = new Date(+m[1], +m[2] - 1, +m[3], +(m[4] || 12), +(m[5] || 0), +(m[6] || 0));
+  } else if (
+    (m = /^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})(?:\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/.exec(
+      s,
+    ))
+  ) {
+    const yr = +m[3] < 100 ? 2000 + +m[3] : +m[3];
+    hasExplicitTime = Boolean(m[4]);
+    d = new Date(yr, +m[2] - 1, +m[1], +(m[4] || 12), +(m[5] || 0), +(m[6] || 0));
+  } else {
+    const parsed = new Date(s);
+    if (!Number.isNaN(parsed.getTime())) {
+      d = parsed;
+      hasExplicitTime = /\d{1,2}:\d{2}/.test(s);
+    }
+  }
+  if (!d || Number.isNaN(d.getTime())) return null;
+  const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+    d.getDate(),
+  ).padStart(2, '0')}`;
+  const timeStr = hasExplicitTime
+    ? `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(
+        d.getSeconds(),
+      ).padStart(2, '0')}`
+    : '';
+  return { iso, hour: d.getHours(), dow: d.getDay(), timeStr };
+}
+
+const numClean = (v: unknown): number => {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
+  const n = parseFloat(String(v || '').replace(/[^\d.\-]/g, ''));
+  return Number.isFinite(n) ? n : 0;
+};
+
+export function inferMachineFromFileName(fileName: string): string {
+  const base = String(fileName || '')
+    .replace(/\.[^.]+$/, '')
+    .trim();
+  if (!base) return '';
+  const vmMatch = /\b(vm|vending(?:\s*machine)?|machine)\s*[-_#]?\s*(\d{1,3}|[a-z])\b/i.exec(
+    base,
+  );
+  if (vmMatch) {
+    const prefix = /^vm$/i.test(vmMatch[1]) ? 'VM' : 'VM';
+    return `${prefix} ${vmMatch[2].toUpperCase()}`;
+  }
+  return '';
+}
+
+export interface ParseNuboxOptions {
+  defaultMachine?: string;
+  forceMachine?: string;
+  fileName?: string;
+}
+
+export function parseNuboxCsv(
+  text: string,
+  options?: ParseNuboxOptions,
+): VendingSaleRow[] {
+  const mat = parseCsvMatrix(text);
+  if (mat.length < 2) return [];
+
+  const isProdHeader = (h: string) =>
+    /^(?:product|goods|item)\s*name$|^commodity$|^product$|^item$/i.test(stripQuotes(h));
+  const isMetaColHeader = (h: string) =>
+    /(?:unit|selling)\s*price|pay(?:ment)?\s*date|create\s*time|order\s*time|sale\s*status|transaction\s*id|^price$|^amount$|^qty$|^quantity$/i.test(
+      stripQuotes(h),
+    );
+
+  let headIdx = mat.findIndex(
+    (r) => r.length >= 3 && r.some(isProdHeader) && r.some(isMetaColHeader),
+  );
+  if (headIdx < 0) {
+    headIdx = mat.findIndex(
+      (r) =>
+        r.some(isProdHeader) &&
+        r.some((c) => /time|date|amount|price|total|sales/i.test(c)),
+    );
+  }
+  const startIdx = headIdx >= 0 ? headIdx : 0;
+  const headers = mat[startIdx].map((h) => stripQuotes(h).toLowerCase());
+
+  const findCol = (patterns: RegExp[]): number => {
+    for (const p of patterns) {
+      const idx = headers.findIndex((h) => p.test(h));
+      if (idx >= 0) return idx;
+    }
+    return -1;
+  };
+
+  const cProd = findCol([
+    /^(?:product|goods|item)\s*name$/,
+    /^(?:product|item|goods|commodity)$/,
+    /product\s*name|goods\s*name|commodity|item\s*name/,
+  ]);
+  const cDate = findCol([
+    /payment\s*date|pay\s*time|create\s*time|order\s*time|sale\s*time/,
+    /date|time/,
+  ]);
+  const cMach = findCol([
+    /machine\s*name|device\s*name|terminal\s*name|cabinet\s*name|vending\s*(?:name|id|machine)|outlet\s*name/,
+    /machine|device|terminal|cabinet|outlet/,
+  ]);
+  const cTxId = findCol([
+    /^(?:transaction|order|trade)\s*(?:id|no|number)$/,
+    /transaction\s*id|order\s*(?:id|no|number)|serial\s*(?:no|number)/,
+  ]);
+  const cQty = findCol([/^qty$|^quantity$/, /count|pcs/]);
+  const cPrice = findCol([/unit\s*price|selling\s*price|^price$/]);
+  const cDisc = findCol([/discount\s*price|^discount$/]);
+  const cSales = findCol([/actual\s*amount|pay\s*amount|total\s*amount|^amount$|^sales$|^total$/]);
+  const cCost = findCol([/^cost$|cost\s*price|purchase\s*price/]);
+  const cPay = findCol([
+    /^payment\s*type$|^pay\s*type$|^pay\s*method$|^payment\s*method$|^channel$|^payment$/,
+    /^payment\s*option$/,
+  ]);
+  const cStat = findCol([/^sale\s*status$|^status$|^state$|^result$/, /deliver/]);
+  const cRefund = findCol([/^refund\s*status$|^refunded$/]);
+
+  if (cProd < 0) return [];
+
+  const forcedMachine = (options?.forceMachine || '').trim();
+  const fileInferredMachine = options?.fileName
+    ? inferMachineFromFileName(options.fileName)
+    : '';
+  const fallbackMachine =
+    fileInferredMachine || (options?.defaultMachine || '').trim() || 'VM 1';
+
+  const today = new Date();
+  const fallbackDt = {
+    iso: `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(
+      today.getDate(),
+    ).padStart(2, '0')}`,
+    hour: 12,
+    dow: today.getDay(),
+    timeStr: '',
+  };
+
+  const out: VendingSaleRow[] = [];
+  for (let i = startIdx + 1; i < mat.length; i++) {
+    const row = mat[i];
+    const firstCell = stripQuotes(row[0] || '');
+    if (
+      (row.length <= 2 && /^(?:payment\s*details|summary|total)/i.test(firstCell)) ||
+      /^payment\s*(?:type|option)$/i.test(firstCell)
+    ) {
+      break;
+    }
+    if (row.length <= cProd) continue;
+    const prodRaw = stripQuotes(row[cProd]);
+    if (!prodRaw || /^(?:total|product\s*name)$/i.test(prodRaw)) continue;
+
+    const rawDate = cDate >= 0 ? row[cDate] : '';
+    const parsedDt = parseDateTimeFlex(rawDate);
+    if (cDate >= 0 && rawDate && !parsedDt && row.length < mat[startIdx].length - 2) {
+      continue;
+    }
+    const dt = parsedDt || fallbackDt;
+
+    const csvMach = cMach >= 0 ? stripQuotes(row[cMach]) : '';
+    const machine = forcedMachine || csvMach || fallbackMachine;
+    const txId = cTxId >= 0 ? stripQuotes(row[cTxId]) : '';
+
+    const qty = cQty >= 0 ? Math.max(1, numClean(row[cQty]) || 1) : 1;
+    const price = cPrice >= 0 ? numClean(row[cPrice]) : 0;
+    const disc = cDisc >= 0 ? Math.max(0, numClean(row[cDisc])) : 0;
+    const netUnit = Math.max(0, price - disc);
+    const salesRaw = cSales >= 0 ? numClean(row[cSales]) : netUnit * qty;
+    const sales = cSales >= 0 ? salesRaw || netUnit * qty : netUnit * qty;
+    const machineCost = cCost >= 0 ? numClean(row[cCost]) : 0;
+    const payment = (cPay >= 0 ? stripQuotes(row[cPay]) : '') || 'Other';
+    const status = (cStat >= 0 ? stripQuotes(row[cStat]) : '') || 'Success';
+    const refundColVal = cRefund >= 0 ? stripQuotes(row[cRefund]) : '';
+    const refunded =
+      /refund/i.test(status) ||
+      (/refund/i.test(refundColVal) && !/not\s*yet/i.test(refundColVal));
+
+    out.push({
+      machine,
+      productRaw: prodRaw,
+      productClean: cleanVendingName(prodRaw),
+      dateIso: dt.iso,
+      hour: dt.hour,
+      dow: dt.dow,
+      ...(dt.timeStr ? { timeStr: dt.timeStr } : {}),
+      ...(txId ? { txId } : {}),
+      qty,
+      price: price || (qty > 0 ? round2(sales / qty) : 0),
+      sales: round2(sales),
+      machineCost: round2(machineCost),
+      payment,
+      status,
+      refunded,
+    });
+  }
+  return out;
+}
+
+function saleRowFingerprint(r: VendingSaleRow): string {
+  const m = normKey(r.machine || 'VM 1');
+  if (r.txId && r.txId.trim()) {
+    return `TX|${m}|${r.txId.trim().toUpperCase()}`;
+  }
+  return [
+    m,
+    r.dateIso,
+    r.timeStr || String(r.hour ?? 12),
+    normKey(r.productRaw || r.productClean),
+    String(r.qty),
+    String(round2(r.sales)),
+    normKey(r.payment),
+    normKey(r.status),
+  ].join('|');
+}
+
+/**
+ * Merges incoming CSV rows into existing rows without duplicating already-uploaded rows.
+ * Uses multiset fingerprint counts so two genuinely identical rows in the same batch are preserved
+ * while re-uploading an overlapping file skips already-present rows cleanly.
+ */
+export function mergeSalesWithDedup(
+  existing: VendingSaleRow[],
+  incoming: VendingSaleRow[],
+): {
+  merged: VendingSaleRow[];
+  addedCount: number;
+  skippedDuplicates: number;
+} {
+  const existingCounts = new Map<string, number>();
+  for (const r of existing) {
+    const fp = saleRowFingerprint(r);
+    existingCounts.set(fp, (existingCounts.get(fp) || 0) + 1);
+  }
+
+  const batchSeen = new Map<string, number>();
+  const toAdd: VendingSaleRow[] = [];
+  let skippedDuplicates = 0;
+
+  for (const r of incoming) {
+    const fp = saleRowFingerprint(r);
+    const nextBatchIdx = (batchSeen.get(fp) || 0) + 1;
+    batchSeen.set(fp, nextBatchIdx);
+    const alreadyInExisting = existingCounts.get(fp) || 0;
+    if (nextBatchIdx <= alreadyInExisting) {
+      skippedDuplicates += 1;
+      continue;
+    }
+    toAdd.push(r);
+  }
+
+  return {
+    merged: [...existing, ...toAdd],
+    addedCount: toAdd.length,
+    skippedDuplicates,
+  };
+}
+
+export function isFailedSale(r: VendingSaleRow): boolean {
+  return /fail|error|cancel|refund|unsuccess|not\s*dispens/i.test(r.status);
+}
+
+export function purchasesFromReceipts(receipts: ReceiptRecord[]): PurchaseLine[] {
+  const out: PurchaseLine[] = [];
+  receipts
+    .filter((r) => r.status !== 'reading' && r.status !== 'queued')
+    .forEach((r) => {
+      const paidAmts = computeReceiptPaidLineAmounts(r);
+      r.items.forEach((it, itemIdx) => {
+        if (!hasItem(it) || !it.name) return;
+        const u = totalUnits(it) ?? it.qty ?? 0;
+        const paidAmtRaw = paidAmts[itemIdx] ?? null;
+        const lineAmt = paidAmtRaw != null ? round2(paidAmtRaw) : null;
+        const cpu =
+          receiptItemCostPerUnit(it, paidAmtRaw, false) ??
+          (paidAmtRaw == null && (it.pack == null || it.pack === 1) ? it.unit ?? null : null);
+
+        if (hasBreakdown(it)) {
+          const valid = (it.breakdown || []).filter((b) => b.name.trim() && b.units > 0);
+          const targetU =
+            breakdownTargetUnits(it) || valid.reduce((a, b) => a + b.units, 0);
+          valid.forEach((b) => {
+            const label = formatBreakdownProductName(b);
+            const sz = (b.size || '').trim();
+            const fullName = sz && !label.toLowerCase().includes(sz.toLowerCase()) ? `${label} ${sz}` : label;
+            const bUnits = round2(b.units);
+            const bAmt =
+              lineAmt != null && targetU > 0
+                ? round2((lineAmt * bUnits) / targetU)
+                : cpu != null
+                  ? round2(cpu * bUnits)
+                  : null;
+            out.push({
+              source: `Receipt: ${r.name}`,
+              dateIso: r.d.date || '',
+              supplier: r.d.supplier || '',
+              item: fullName,
+              units: bUnits,
+              costPerUnit: cpu,
+              amount: bAmt,
+            });
+          });
+          return;
+        }
+
+        out.push({
+          source: `Receipt: ${r.name}`,
+          dateIso: r.d.date || '',
+          supplier: r.d.supplier || '',
+          item: it.name,
+          units: u,
+          costPerUnit: cpu,
+          amount: lineAmt,
+        });
+      });
+    });
+  return out;
+}
+
+export async function parsePurchaseFile(file: File): Promise<PurchaseLine[]> {
+  const out: PurchaseLine[] = [];
+  if (/\.csv$/i.test(file.name)) {
+    const mat = parseCsvMatrix(await file.text());
+    if (mat.length < 2) return [];
+    const h = mat[0].map((x) => x.toLowerCase());
+    const ci = (rx: RegExp) => h.findIndex((x) => rx.test(x));
+    const cDate = ci(/^date$/i);
+    const cSup = ci(/supplier/i);
+    const cItem = ci(/^item$/i);
+    const cUnits = ci(/total\s*units|^qty/i);
+    const cCost = ci(/cost\s*per\s*unit|price/i);
+    const cAmt = ci(/amount/i);
+    if (cItem < 0) return [];
+    for (let i = 1; i < mat.length; i++) {
+      const r = mat[i];
+      const item = (r[cItem] || '').trim();
+      if (!item || /^total$/i.test(item)) continue;
+      const dt = parseDateTimeFlex(cDate >= 0 ? r[cDate] : '');
+      out.push({
+        source: file.name,
+        dateIso: dt ? dt.iso : '',
+        supplier: cSup >= 0 ? r[cSup] || '' : '',
+        item,
+        units: cUnits >= 0 ? numClean(r[cUnits]) : 0,
+        costPerUnit: cCost >= 0 && r[cCost] ? numClean(r[cCost]) : null,
+        amount: cAmt >= 0 && r[cAmt] ? numClean(r[cAmt]) : null,
+      });
+    }
+    return out;
+  }
+
+  // Excel .xlsx via ExcelJS
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(await file.arrayBuffer());
+  const ws = wb.getWorksheet('Items') || wb.worksheets[0];
+  if (!ws) return [];
+  const headers: string[] = [];
+  ws.getRow(1).eachCell((cell, col) => {
+    headers[col] = String(cell.value || '').toLowerCase();
+  });
+  const colIdx = (rx: RegExp) => headers.findIndex((x) => x && rx.test(x));
+  const cDate = colIdx(/^date$/i);
+  const cSup = colIdx(/supplier/i);
+  const cItem = colIdx(/^item$/i);
+  const cUnits = colIdx(/total\s*units|^qty/i);
+  const cCost = colIdx(/cost\s*per\s*unit|price/i);
+  const cAmt = colIdx(/amount/i);
+  if (cItem < 1) return [];
+
+  ws.eachRow((row, rn) => {
+    if (rn === 1) return;
+    const val = (c: number) => {
+      if (c < 1) return '';
+      const v: any = row.getCell(c).value;
+      if (v && typeof v === 'object' && 'result' in v) return v.result;
+      return v;
+    };
+    const item = String(val(cItem) || '').trim();
+    if (!item || /^total$/i.test(item)) return;
+    const rawDt = val(cDate);
+    let dateIso = '';
+    if (rawDt instanceof Date) {
+      dateIso = rawDt.toISOString().slice(0, 10);
+    } else {
+      const dt = parseDateTimeFlex(String(rawDt || ''));
+      if (dt) dateIso = dt.iso;
+    }
+    const costRaw = val(cCost);
+    const amtRaw = val(cAmt);
+    out.push({
+      source: file.name,
+      dateIso,
+      supplier: cSup > 0 ? String(val(cSup) || '') : '',
+      item,
+      units: cUnits > 0 ? numClean(val(cUnits)) : 0,
+      costPerUnit: costRaw !== '' && costRaw != null ? numClean(costRaw) : null,
+      amount: amtRaw !== '' && amtRaw != null ? numClean(amtRaw) : null,
+    });
+  });
+  return out;
+}
+
+export function dedupPurchases(lines: PurchaseLine[]): PurchaseLine[] {
+  const seen = new Set<string>();
+  const out: PurchaseLine[] = [];
+  for (const p of lines) {
+    const k = `${p.dateIso}|${normKey(p.supplier)}|${normKey(p.item)}|${p.units}|${p.amount ?? ''}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(p);
+  }
+  return out;
+}
+
+function matchTokens(text: string): string[] {
+  const joinedAmp = String(text || '').replace(/([A-Za-z0-9])&([A-Za-z0-9])/g, '$1$2');
+  return normKey(joinedAmp)
+    .split(' ')
+    .filter((t) => t.length >= 2);
+}
+
+export function suggestPurchaseMatch(
+  machineName: string,
+  purchaseNames: string[],
+): string {
+  if (!purchaseNames.length) return '';
+  const mTokens = new Set(matchTokens(machineName));
+  if (!mTokens.size) return '';
+  let best = '';
+  let bestScore = 0;
+  for (const pn of purchaseNames) {
+    const pTokens = matchTokens(pn);
+    if (!pTokens.length) continue;
+    let hits = 0;
+    mTokens.forEach((t) => {
+      const exact = pTokens.includes(t);
+      const partial =
+        t.length >= 3 && pTokens.some((pt) => pt.length >= 3 && (pt.includes(t) || t.includes(pt)));
+      if (exact || partial) {
+        hits++;
+      }
+    });
+    const score = hits / Math.max(mTokens.size, 1);
+    if (hits >= 1 && score > bestScore) {
+      bestScore = score;
+      best = pn;
+    }
+  }
+  return bestScore >= 0.45 ? best : '';
+}
+
+export function loadVendingMappings(): Record<string, string> {
+  return lsJson<Record<string, string>>('vm_map_v1', {});
+}
+
+export function saveVendingMappings(m: Record<string, string>): void {
+  lsSet('vm_map_v1', JSON.stringify(m));
+}
+
+export function loadVendingStockEdits(): Record<
+  string,
+  { opening?: number; counted?: number }
+> {
+  return lsJson('vm_stock_v1', {});
+}
+
+export function saveVendingStockEdits(
+  s: Record<string, { opening?: number; counted?: number }>,
+): void {
+  lsSet('vm_stock_v1', JSON.stringify(s));
+}
+
+export function loadStoredPurchaseFiles(): PurchaseLine[] {
+  return lsJson<PurchaseLine[]>('vm_pfiles_v1', []);
+}
+
+export function saveStoredPurchaseFiles(lines: PurchaseLine[]): void {
+  lsSet('vm_pfiles_v1', JSON.stringify(lines));
+}
+
+export const VENDING_AI_PROMPT = (
+  unmatched: string[],
+  purchaseItems: string[],
+) => `Match each vending machine product name to the closest supplier purchase item name from the list below.
+If there is no clear match in the purchase list, return null for that machine product.
+
+Machine products:
+${unmatched.map((x, i) => `${i + 1}. ${x}`).join('\n')}
+
+Purchase items:
+${purchaseItems.map((x, i) => `${i + 1}. ${x}`).join('\n')}
+
+Reply with ONLY one JSON object: {"matches": {"<machine product exact string>": "<purchase item exact string or null>"}}`;
+
+export interface MachineSaleBreakdown {
+  machine: string;
+  units: number;
+  sales: number;
+}
+
+export interface ProductSummary {
+  key: string;
+  displayName: string;
+  purchaseName: string;
+  units: number;
+  sales: number;
+  cost: number;
+  hasPurchaseCost?: boolean;
+  profit: number;
+  marginPct: number;
+  abc: 'A' | 'B' | 'C';
+  sharePct: number;
+  cumPct: number;
+  machines: MachineSaleBreakdown[];
+}
+
+export interface MachineSummary {
+  machine: string;
+  validOrders: number;
+  failedOrders: number;
+  successRatePct: number;
+  units: number;
+  sales: number;
+  cost: number;
+  profit: number;
+  marginPct: number;
+  sharePct: number;
+  cashlessPct: number;
+}
+
+export async function exportVendingExcel(
+  products: ProductSummary[],
+  payments: { method: string; count: number; total: number }[],
+  stockRows: {
+    item: string;
+    opening: number;
+    bought: number;
+    sold: number;
+    expected: number;
+    counted: number | '';
+    diff: number | '';
+  }[],
+  failed: VendingSaleRow[],
+  periodLabel: string,
+  machines: MachineSummary[] = [],
+): Promise<string> {
+  const prodHead: SheetCell[] = [
+    'ABC',
+    'Product',
+    'Mapped Purchase Item',
+    'Sold At (Machines)',
+    'Units Sold',
+    'Sales (RM)',
+    'Cost (RM)',
+    'Profit (RM)',
+    'Margin %',
+    'Share %',
+  ];
+  const prodRows: SheetCell[][] = products.map((p) => [
+    p.abc,
+    p.displayName,
+    p.purchaseName,
+    p.machines.map((m) => `${m.machine} (${m.units})`).join(', '),
+    p.units,
+    p.sales,
+    p.cost,
+    p.profit,
+    round2(p.marginPct),
+    round2(p.sharePct),
+  ]);
+
+  const machHead: SheetCell[] = [
+    'Machine',
+    'Valid Orders',
+    'Failed',
+    'Success %',
+    'Units Sold',
+    'Sales (RM)',
+    'Cost (RM)',
+    'Profit (RM)',
+    'Margin %',
+    'Share %',
+    'Cashless %',
+  ];
+  const machRows: SheetCell[][] = machines.map((m) => [
+    m.machine,
+    m.validOrders,
+    m.failedOrders,
+    round2(m.successRatePct),
+    m.units,
+    m.sales,
+    m.cost,
+    m.profit,
+    round2(m.marginPct),
+    round2(m.sharePct),
+    round2(m.cashlessPct),
+  ]);
+
+  const payHead: SheetCell[] = ['Payment Method', 'Transactions', 'Total (RM)'];
+  const payRows: SheetCell[][] = payments.map((p) => [p.method, p.count, p.total]);
+
+  const stkHead: SheetCell[] = [
+    'Item',
+    'Opening',
+    'Bought',
+    'Sold',
+    'Expected Left',
+    'Counted',
+    'Difference',
+  ];
+  const stkRows: SheetCell[][] = stockRows.map((s) => [
+    s.item,
+    s.opening,
+    s.bought,
+    s.sold,
+    s.expected,
+    s.counted,
+    s.diff,
+  ]);
+
+  const failHead: SheetCell[] = ['Date', 'Machine', 'Product', 'Amount (RM)', 'Status'];
+  const failRows: SheetCell[][] = failed.map((f) => [
+    f.dateIso,
+    f.machine,
+    f.productRaw,
+    f.sales,
+    f.status,
+  ]);
+
+  const specs: ExcelSheetSpec[] = [
+    {
+      name: 'Products & ABC',
+      rows: [prodHead, ...prodRows],
+      widths: [8, 30, 32, 28, 12, 14, 14, 14, 12, 12],
+      fmts: { 5: '#,##0.00', 6: '#,##0.00', 7: '#,##0.00', 8: '0.0', 9: '0.0' },
+      freeze: 1,
+      filter: prodRows.length + 1,
+    },
+    ...(machRows.length > 0
+      ? [
+          {
+            name: 'By Machine',
+            rows: [machHead, ...machRows],
+            widths: [22, 14, 10, 12, 12, 14, 14, 14, 12, 12, 12],
+            fmts: { 3: '0.0', 5: '#,##0.00', 6: '#,##0.00', 7: '#,##0.00', 8: '0.0', 9: '0.0', 10: '0.0' },
+            freeze: 1,
+          } satisfies ExcelSheetSpec,
+        ]
+      : []),
+    {
+      name: 'Stock Movement',
+      rows: [stkHead, ...stkRows],
+      widths: [36, 12, 12, 12, 14, 12, 12],
+      freeze: 1,
+    },
+    {
+      name: 'Payments',
+      rows: [payHead, ...payRows],
+      widths: [24, 14, 16],
+      fmts: { 2: '#,##0.00' },
+      freeze: 1,
+    },
+    {
+      name: 'Failed Sales',
+      rows: [failHead, ...failRows],
+      widths: [14, 20, 30, 14, 22],
+      fmts: { 3: '#,##0.00' },
+      freeze: 1,
+    },
+  ];
+  const fn = `Vending-Sales_${periodLabel || lsGet('bs_company') || 'report'}.xlsx`.replace(
+    /[^a-zA-Z0-9._-]+/g,
+    '-',
+  );
+  triggerDownload(fn, await buildXlsx(specs));
+  return fn;
+}
+
+===== FILE: src/types/app.ts =====
+export type ThemeMode = 'light' | 'dark' | 'system';
+export type AccentTheme = 'teal' | 'komas' | 'blue' | 'indigo' | 'amber' | 'slate';
+
+export type TabId = 'receipts' | 'products' | 'statements' | 'vending' | 'stock' | 'match' | 'reports' | 'remarks' | 'backup' | 'setup' | 'admin';
+
+export type RoleId = 'superadmin' | 'admin' | 'manager' | 'staff' | 'viewer' | 'guest';
+
+export type AdminSubTab = 'cfg' | 'users' | 'rbac' | 'setup' | 'backup' | 'audit';
+
+export type PermissionId =
+  | 'tab.receipts'
+  | 'tab.products'
+  | 'tab.statements'
+  | 'tab.vending'
+  | 'tab.stock'
+  | 'tab.match'
+  | 'tab.reports'
+  | 'tab.remarks'
+  | 'tab.backup'
+  | 'tab.setup'
+  | 'tab.admin'
+  | 'act.edit'
+  | 'act.manageProducts'
+  | 'act.export'
+  | 'act.delete'
+  | 'act.manageUsers'
+  | 'act.manageRbac'
+  | 'act.viewAudit'
+  | 'act.exportAudit'
+  | 'act.clearAudit'
+  | 'act.manageConfig'
+  | 'act.resetWorkspace';
+
+export type RaciCode = 'A' | 'R' | 'C' | 'I' | '-';
+
+export type RaciModuleId =
+  | 'mod.receipts'
+  | 'mod.products'
+  | 'mod.statements'
+  | 'mod.vending'
+  | 'mod.stock'
+  | 'mod.match'
+  | 'mod.reports'
+  | 'mod.remarks'
+  | 'mod.config'
+  | 'mod.users'
+  | 'mod.rbac'
+  | 'mod.setup'
+  | 'mod.backup'
+  | 'mod.audit'
+  | 'mod.reset';
+
+export type RaciMatrix = Record<RaciModuleId, Record<RoleId, RaciCode>>;
+
+export interface UserAccount {
+  id: string;
+  username: string;
+  name: string;
+  role: RoleId;
+  active: boolean;
+  salt?: string;
+  hash?: string;
+  lastLogin: string | null;
+  failedCount?: number;
+  lockedUntil?: number | null;
+  createdAt: string;
+}
+
+export interface SessionState {
+  userId: string;
+  username: string;
+  name: string;
+  role: RoleId;
+  loginAt: number;
+  lastActivity: number;
+  remember: boolean;
+}
+
+export type AuditCategory = 'AUTH' | 'RBAC' | 'CONFIG' | 'DATA' | 'EXPORT' | 'SECURITY';
+export type AuditStatus = 'SUCCESS' | 'DENIED' | 'WARNING';
+
+export interface AuditEntry {
+  id: string;
+  ts: string;
+  user: string;
+  role: string;
+  category: AuditCategory;
+  action: string;
+  status: AuditStatus;
+  detail: string;
+}
+
+export interface AppConfig {
+  appName: string;
+  theme: ThemeMode;
+  themeEnabled: boolean;
+  accentTheme: AccentTheme;
+  defaultTab: TabId;
+  envLabel: string;
+  currency: string;
+  timeoutMins: number;
+  maxFail: number;
+  lockMins: number;
+  minPwLen: number;
+  auditCap: number;
+  logExports: boolean;
+  logDenied: boolean;
+}
+
+export type RbacMatrix = Record<RoleId, Record<PermissionId, boolean>>;
+
+// --- Receipts ---
+export interface BrandRule {
+  k: string;
+  n: string;
+}
+
+export interface MemoryItem {
+  name: string;
+  code?: string;
+  brand?: string;
+  size?: string;
+  pack?: number;
+  desc?: string;
+}
+
+export interface ReceiptItemBreakdown {
+  catalogProductId?: number | null;
+  name: string;
+  variant?: string;
+  size?: string;
+  units: number;
+}
+
+export interface ReceiptItem {
+  catalogProductId?: number | null;
+  code: string;
+  name: string;
+  qty: number | null;
+  unit: number | null;
+  amount: number | null;
+  pack: number | null;
+  packAuto: boolean;
+  size?: string;
+  sizeAuto?: boolean;
+  desc: string;
+  brand: string;
+  brandAuto: boolean;
+  breakdown?: ReceiptItemBreakdown[];
+}
+
+export interface ReceiptHeader {
+  supplier: string;
+  regNo: string;
+  branch: string;
+  receiptNo: string;
+  date: string;
+  time: string;
+  payment: string;
+  totalQty: number | null;
+  subtotal: number | null;
+  discount: number | null;
+  tax: number | null;
+  rounding: number | null;
+  total: number | null;
+  cash: number | null;
+  change: number | null;
+  notes: string;
+}
+
+export interface ReceiptRecord {
+  id: number;
+  name: string;
+  sig: string;
+  status: 'queued' | 'reading' | 'done' | 'error';
+  error: string;
+  thumb: string;
+  full: string;
+  blobs: Blob[];
+  d: ReceiptHeader;
+  items: ReceiptItem[];
+}
+
+// --- Bank Statements ---
+export interface CategoryRule {
+  k: string;
+  c: string;
+}
+
+export interface BankTxn {
+  page: number;
+  dateStr: string;
+  date: Date;
+  branchCode: string;
+  branch: string;
+  mnemonic: string;
+  isQR: boolean;
+  debit: number;
+  credit: number;
+  balance: number;
+  details: string[];
+  category?: string;
+  check?: string;
+}
+
+export interface BankValidation {
+  count: number;
+  sumCredit: number;
+  sumDebit: number;
+  nCredit: number;
+  nDebit: number;
+  opening: number;
+  closing: number;
+  balanceErrors: number;
+  unparsed: string[];
+  footer: {
+    creditAmt?: number;
+    creditCnt?: number;
+    debitAmt?: number;
+    debitCnt?: number;
+    endBal?: number;
+  };
+  creditAmtOK: boolean | null;
+  creditCntOK: boolean | null;
+  debitAmtOK: boolean | null;
+  debitCntOK: boolean | null;
+  endBalOK: boolean | null;
+  begBalKnown: boolean;
+}
+
+export interface BankStatementMeta {
+  bank: string;
+  bankPrinted?: string;
+  accountNo: string;
+  currency: string;
+  product: string;
+  accountName: string;
+  printed: string;
+  printedDate: Date | null;
+  dateLabel: string;
+  branch?: string;
+  notes: string[];
+}
+
+export interface BankStatementResult {
+  sig: string;
+  bank: string;
+  name: string;
+  created: Date | null;
+  createdSource: string;
+  meta: BankStatementMeta;
+  txns: BankTxn[];
+  validation: BankValidation;
+  carry: {
+    ok: boolean;
+    prev: number;
+    prevName: string;
+  } | null;
+}
+
+// --- Vending ---
+export interface VendingSaleRow {
+  machine: string;
+  productRaw: string;
+  productClean: string;
+  dateIso: string; // YYYY-MM-DD
+  hour: number;
+  dow: number; // 0-6
+  timeStr?: string;
+  txId?: string;
+  qty: number;
+  price: number;
+  sales: number;
+  machineCost: number;
+  payment: string;
+  status: string;
+  refunded: boolean;
+}
+
+export interface PurchaseLine {
+  source: string;
+  dateIso: string;
+  supplier: string;
+  item: string;
+  units: number;
+  costPerUnit: number | null;
+  amount: number | null;
+}
+
+export interface VendingStockEdit {
+  catalogProductId?: number | null;
+  opening?: number;
+  carriedOpening?: number;
+  adjustment?: number;
+  adjustNote?: string;
+  productName?: string;
+  sizeLabel?: string;
+  unitCost?: number;
+  counted?: number;
+  productOverride?: string;
+  sizeOverride?: string;
+}
+
+export interface VendingWorkspaceData {
+  sales: VendingSaleRow[];
+  filePurchases: PurchaseLine[];
+  mappings: Record<string, string>;
+  stockEdits: Record<string, VendingStockEdit>;
+}
+
+export interface WorkspaceArchiveRecord {
+  id: number;
+  label: string;
+  periodStart: string;
+  periodEnd: string;
+  receiptsCount: number;
+  statementsCount: number;
+  salesCount: number;
+  receipts: Array<Omit<ReceiptRecord, 'blobs' | 'full'>>;
+  statements: BankStatementResult[];
+  vending: VendingWorkspaceData;
+  archivedByEmail: string;
+  archivedAt: string;
+}
+
+// --- Reports-Only Vending Analytics & Categorization ---
+export type ProductCategoryGroup = 'Drink' | 'Food & Snacks' | 'Other';
+
+export type ProductSubCategory =
+  | 'Carbonated Soft Drinks'
+  | 'Isotonic & Energy'
+  | 'Dairy & Chocolate Milk'
+  | 'Coffee & Tea'
+  | 'Asian / Herbal & Soy'
+  | 'Water & Juices'
+  | 'Snacks & Chips (Jajan)'
+  | 'Chocolate & Candy Bars'
+  | 'Biscuits & Wafers'
+  | 'Bakery & Bread'
+  | 'Instant & Cup Meals'
+  | 'Uncategorized';
+
+export interface ReportCategorySelection {
+  group: ProductCategoryGroup;
+  subCategory: ProductSubCategory;
+}
+
+export interface ReportKeywordRule {
+  id: string;
+  keyword: string;
+  group: ProductCategoryGroup;
+  subCategory: ProductSubCategory;
+}
+
+export interface ReportMonthlyExpense {
+  rent: number;
+  electricity: number;
+  telemetry: number;
+  restockTransport: number;
+  other: number;
+  note?: string;
+}
+
+export type CapexCategory =
+  | 'Machine Purchase'
+  | 'Delivery & Installation'
+  | 'Cashless / Telemetry Hardware'
+  | 'Site Deposit & Setup'
+  | 'Other CAPEX';
+
+export interface ReportCapexItem {
+  id: string;
+  month: string; // YYYY-MM
+  machine: string;
+  category: CapexCategory;
+  description: string;
+  amount: number;
+  note?: string;
+}
+
+export interface ReportVendingPrefs {
+  productOverrides: Record<string, ReportCategorySelection>;
+  keywordRules: ReportKeywordRule[];
+  monthlyExpenses: Record<string, ReportMonthlyExpense>;
+  capexItems?: ReportCapexItem[];
+}
+
+// --- Master Product Catalog ---
+export interface CatalogProduct {
+  id: number;
+  name: string;
+  sizeLabel: string;
+  brand: string;
+  categoryGroup: ProductCategoryGroup;
+  subCategory: ProductSubCategory;
+  defaultPack: number | null;
+  barcode: string;
+  supplierAliases: string[];
+  vendingAliases: string[];
+  active: boolean;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CatalogProductInput {
+  name: string;
+  sizeLabel?: string;
+  brand?: string;
+  categoryGroup?: ProductCategoryGroup;
+  subCategory?: ProductSubCategory;
+  defaultPack?: number | null;
+  barcode?: string;
+  supplierAliases?: string[];
+  vendingAliases?: string[];
+  active?: boolean;
+  notes?: string;
+}
+
+// --- Workspace Remarks & Assessment ---
+export type RemarkCategory =
+  | 'Data Safety'
+  | 'Limits'
+  | 'Security'
+  | 'Testing'
+  | 'Verification'
+  | 'Documentation'
+  | 'Operations';
+
+export type RemarkSeverity = 'High' | 'Medium' | 'Low' | 'Note';
+
+export type RemarkStatus = 'Open' | 'In Progress' | 'Resolved' | 'Acknowledged';
+
+export interface WorkspaceRemarkItem {
+  id: string;
+  title: string;
+  category: RemarkCategory;
+  severity: RemarkSeverity;
+  status: RemarkStatus;
+  detail: string;
+  note: string;
+  source: 'assessment' | 'custom';
+  authorEmail: string;
+  updatedAt: string;
+}
+
+// --- AI Provider ---
+export type AiProviderId = 'anthropic' | 'openai' | 'gemini';
+
+
+===== FILE: src/App.tsx =====
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
+import { AlertCircle, CheckCircle2, Cloud, Database, Loader2, X } from 'lucide-react';
+import type {
+  AccentTheme,
+  AdminSubTab,
+  AppConfig,
+  AuditCategory,
+  AuditEntry,
+  AuditStatus,
+  BankStatementResult,
+  CatalogProduct,
+  CatalogProductInput,
+  PermissionId,
+  RaciMatrix,
+  RbacMatrix,
+  ReceiptRecord,
+  ReportVendingPrefs,
+  RoleId,
+  SessionState,
+  TabId,
+  ThemeMode,
+  UserAccount,
+  VendingWorkspaceData,
+  WorkspaceArchiveRecord,
+  WorkspaceRemarkItem,
+} from './types/app';
+
+const EMPTY_REPORT_PREFS: ReportVendingPrefs = {
+  productOverrides: {},
+  keywordRules: [],
+  monthlyExpenses: {},
+  capexItems: [],
+};
+import {
+  DEFAULT_CONFIG,
+  DEFAULT_RACI,
+  DEFAULT_RBAC,
+  ROLE_LABELS,
+  applyThemeToDom,
+} from './services/auth';
+import {
+  archiveWorkspaceInCloud,
+  bulkImportCatalogProducts,
+  changeLocalOwnPassword,
+  clearCloudAudit,
+  clearWorkspaceMonthInCloud,
+  createCatalogProduct,
+  createLocalUser,
+  deleteCatalogProduct,
+  deleteCloudArchive,
+  deleteCloudUser,
+  downloadLocalSqliteDb,
+  fetchLocalBackupJson,
+  fetchLocalStatus,
+  fetchPublicAppearance,
+  fetchRuntimeInfo,
+  fetchWorkspaceBootstrap,
+  importLocalTransferBundle,
+  localLogin,
+  localLogout,
+  localRegister,
+  localSetupAdmin,
+  mergeCatalogProducts,
+  pullCloudWorkspaceToLocal,
+  pushLocalWorkspaceToCloud,
+  recordCloudAudit,
+  resetAllWorkspaceDataInCloud,
+  resetLocalUserPassword,
+  saveCloudConfig,
+  saveCloudLogo,
+  saveCloudRaci,
+  saveCloudRbac,
+  saveCloudRemarks,
+  saveCloudReportPrefs,
+  saveDismissedLegacyKeys,
+  syncReceiptsToCloud,
+  syncStatementsToCloud,
+  syncVendingToCloud,
+  updateCatalogProduct,
+  updateCloudUser,
+  type CloudPullSummary,
+  type CloudPushSummary,
+  type LocalTransferImportResult,
+  type WorkspaceBootstrap,
+} from './services/api';
+import {
+  getSavedModePreference,
+  isLocalMode,
+  setBackendMode,
+  setOnLocalUnauthorized,
+  type BackendMode,
+} from './services/runtimeMode';
+import { DEFAULT_WORKSPACE_REMARKS } from './services/remarksDefaults';
+import { auth, googleAuthProvider } from './lib/firebase';
+import { aiSample } from './services/ai';
+import { loadSavedReceipts, persistReceipts } from './services/receiptLogic';
+import { loadSavedStatements, persistStatements } from './services/bankLogic';
+import {
+  saveStoredPurchaseFiles,
+  saveVendingMappings,
+  saveVendingStockEdits,
+} from './services/vendingLogic';
+import { lsDel, lsGet, lsSet, triggerDownload } from './services/storage';
+import { normCatalogText } from './services/stockCore';
+import { LoginGate } from './components/LoginGate';
+import { ADMIN_NAV_ITEMS, NAV_TABS, SidebarNav } from './components/SidebarNav';
+import { ReceiptsTab } from './components/ReceiptsTab';
+import { ProductsTab } from './components/ProductsTab';
+import { StatementsTab } from './components/StatementsTab';
+import { VendingTab } from './components/VendingTab';
+import { StockTab } from './components/StockTab';
+import { MatchTab } from './components/MatchTab';
+import { ReportsTab } from './components/ReportsTab';
+import { RemarksTab } from './components/RemarksTab';
+import { AdminTab } from './components/AdminTab';
+import { ProfileModal } from './components/Modals';
+
+export default function App() {
+  const [ready, setReady] = useState(false);
+  const [runtimeLoaded, setRuntimeLoaded] = useState(false);
+  const [backendMode, setBackendModeState] = useState<BackendMode>('firebase');
+  const [standaloneForced, setStandaloneForced] = useState(false);
+  const [localInitialized, setLocalInitialized] = useState(false);
+  const [localDbPath, setLocalDbPath] = useState('data/workspace.db');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
+  const [users, setUsers] = useState<UserAccount[]>([]);
+  const [rbac, setRbac] = useState<RbacMatrix>(() => structuredClone(DEFAULT_RBAC));
+  const [raci, setRaci] = useState<RaciMatrix>(() => structuredClone(DEFAULT_RACI));
+  const [audit, setAudit] = useState<AuditEntry[]>([]);
+  const [session, setSession] = useState<SessionState | null>(null);
+
+  const [activeTab, setActiveTab] = useState<TabId>('receipts');
+  const [adminSub, setAdminSub] = useState<AdminSubTab>('cfg');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [aiReady, setAiReady] = useState(() => aiSample.hasKey());
+  const [logoSrc, setLogoSrc] = useState('');
+  const [settingsEpoch, setSettingsEpoch] = useState(0);
+
+  // Workspace data
+  const [receipts, setReceipts] = useState<ReceiptRecord[]>([]);
+  const [restoredCount, setRestoredCount] = useState(0);
+  const cloudHydratedRef = useRef(false);
+  const skipNextReceiptsSyncRef = useRef(false);
+
+  const [statements, setStatements] = useState<BankStatementResult[]>([]);
+  const skipNextStatementsSyncRef = useRef(false);
+
+  const [vendingData, setVendingData] = useState<VendingWorkspaceData>({
+    sales: [],
+    filePurchases: [],
+    mappings: {},
+    stockEdits: {},
+  });
+  const skipNextVendingSyncRef = useRef(false);
+  const [products, setProducts] = useState<CatalogProduct[]>([]);
+  const productsRef = useRef<CatalogProduct[]>([]);
+  useEffect(() => {
+    productsRef.current = products;
+  }, [products]);
+  const [archives, setArchives] = useState<WorkspaceArchiveRecord[]>([]);
+  const [reportPrefs, setReportPrefs] = useState<ReportVendingPrefs>(EMPTY_REPORT_PREFS);
+  const [remarks, setRemarks] = useState<WorkspaceRemarkItem[]>(DEFAULT_WORKSPACE_REMARKS);
+  const [dismissedLegacyKeys, setDismissedLegacyKeys] = useState<string[]>([]);
+
+  // Persistent cloud receipt sync indicator
+  const [receiptSync, setReceiptSync] = useState<{
+    status: 'idle' | 'pending' | 'syncing' | 'synced' | 'error';
+    count: number;
+    detail: string;
+    updatedAt?: string;
+    visible: boolean;
+  }>({
+    status: 'idle',
+    count: 0,
+    detail: '',
+    visible: false,
+  });
+  const syncHideTimerRef = useRef<number | null>(null);
+
+  // Modals & toast
+  const [showProfile, setShowProfile] = useState(false);
+  const [toast, setToast] = useState<{ msg: string; tone: 'ok' | 'bad' } | null>(
+    null,
+  );
+  const toastTimerRef = useRef<number | null>(null);
+
+  const notify = useCallback((msg: string, tone: 'ok' | 'bad' = 'ok') => {
+    setToast({ msg, tone });
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3500);
+  }, []);
+
+  const appendAuditLocal = useCallback(
+    (entry: AuditEntry) => {
+      setAudit((prev) => [entry, ...prev].slice(0, Math.max(50, config.auditCap || 1000)));
+    },
+    [config.auditCap],
+  );
+
+  // Refresh server-side Gemini status
+  const syncAiStatus = useCallback(() => {
+    aiSample.refreshServerStatus().then(() => {
+      setAiReady(aiSample.hasKey());
+    });
+  }, []);
+
+  useEffect(() => {
+    syncAiStatus();
+    const handleOnline = () => syncAiStatus();
+    const handleOffline = () => setAiReady(aiSample.hasKey());
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [syncAiStatus]);
+
+  const resetWorkspaceClientState = useCallback(() => {
+    cloudHydratedRef.current = false;
+    setSession(null);
+    setUsers([]);
+    setAudit([]);
+    setRaci(structuredClone(DEFAULT_RACI));
+    setAdminSub('cfg');
+    setReceipts([]);
+    setStatements([]);
+    setVendingData({ sales: [], filePurchases: [], mappings: {}, stockEdits: {} });
+    setProducts([]);
+    setArchives([]);
+    setReportPrefs(EMPTY_REPORT_PREFS);
+    setRemarks(DEFAULT_WORKSPACE_REMARKS);
+    setDismissedLegacyKeys([]);
+    setReceiptSync({ status: 'idle', count: 0, detail: '', visible: false });
+    setRestoredCount(0);
+  }, []);
+
+  const hydratePublicAppearance = useCallback(async (isActiveCheck?: () => boolean) => {
+    const pub = await fetchPublicAppearance();
+    if (isActiveCheck && !isActiveCheck()) return;
+    if (pub) {
+      const localAccent = lsGet('oh_user_accent_v1') as AccentTheme | null;
+      setConfig((prev) => ({
+        ...prev,
+        appName: pub.appName || DEFAULT_CONFIG.appName,
+        theme: pub.theme,
+        themeEnabled: pub.themeEnabled,
+        accentTheme: localAccent || pub.accentTheme,
+        envLabel: pub.envLabel,
+      }));
+      setLogoSrc(pub.logoSrc || '');
+    }
+  }, []);
+
+  const applyBootstrap = useCallback(
+    async (
+      boot: WorkspaceBootstrap,
+      isActiveCheck?: () => boolean,
+      options?: { preserveRoute?: boolean },
+    ) => {
+      if (isActiveCheck && !isActiveCheck()) return;
+
+      setAuthError(null);
+      const localAccent = lsGet('oh_user_accent_v1') as AccentTheme | null;
+      setConfig(
+        localAccent
+          ? { ...boot.config, accentTheme: localAccent }
+          : boot.config,
+      );
+      setRbac(boot.rbac);
+      setRaci(boot.raci || structuredClone(DEFAULT_RACI));
+      setLogoSrc(boot.logoSrc || '');
+      setReportPrefs(boot.reportPrefs || EMPTY_REPORT_PREFS);
+      setRemarks(boot.remarks || DEFAULT_WORKSPACE_REMARKS);
+      setDismissedLegacyKeys(boot.dismissedLegacyKeys || []);
+      setUsers(boot.users || []);
+      setAudit(boot.audit || []);
+
+      const nextSession: SessionState = {
+        userId: boot.me.id,
+        username: boot.me.username,
+        name: boot.me.name,
+        role: boot.me.role,
+        loginAt: Date.now(),
+        lastActivity: Date.now(),
+        remember: true,
+      };
+      setSession(nextSession);
+
+      // Merge local IndexedDB blobs onto receipt metadata when available
+      let localReceipts: ReceiptRecord[] = [];
+      try {
+        localReceipts = await loadSavedReceipts();
+      } catch {
+        localReceipts = [];
+      }
+      if (isActiveCheck && !isActiveCheck()) return;
+
+      const localBySig = new Map<string, ReceiptRecord>();
+      localReceipts.forEach((lr) => {
+        if (lr.sig) localBySig.set(lr.sig, lr);
+      });
+
+      const mergedReceipts: ReceiptRecord[] = (boot.receipts || []).map((cr) => {
+        const localMatch =
+          (cr.sig ? localBySig.get(cr.sig) : undefined) ||
+          localReceipts.find((lr) => lr.id === cr.id);
+        const wasInterrupted = cr.status === 'reading' || cr.status === 'queued';
+        return {
+          ...cr,
+          status: wasInterrupted ? 'error' : cr.status,
+          error: wasInterrupted ? 'Reading was interrupted. Press Read to try again.' : cr.error,
+          full: localMatch?.full || cr.thumb || '',
+          blobs: localMatch?.blobs || [],
+        };
+      });
+
+      skipNextReceiptsSyncRef.current = true;
+      setReceipts(mergedReceipts);
+      setRestoredCount(mergedReceipts.length);
+
+      skipNextStatementsSyncRef.current = true;
+      setStatements(boot.statements || []);
+
+      skipNextVendingSyncRef.current = true;
+      setVendingData(
+        boot.vending || {
+          sales: [],
+          filePurchases: [],
+          mappings: {},
+          stockEdits: {},
+        },
+      );
+      setProducts(boot.products || []);
+      setArchives(boot.archives || []);
+      setReceiptSync({
+        status: 'synced',
+        count: mergedReceipts.length,
+        detail: `${mergedReceipts.length} receipt(s) in ${isLocalMode() ? 'local SQLite' : 'cloud'}`,
+        updatedAt: new Date().toLocaleTimeString(),
+        visible: false,
+      });
+
+      if (!options?.preserveRoute) {
+        const defPerm = NAV_TABS.find((t) => t.id === boot.config.defaultTab)?.perm;
+        if (defPerm && boot.rbac[boot.me.role]?.[defPerm]) {
+          setActiveTab(boot.config.defaultTab);
+        } else {
+          const first = NAV_TABS.find((t) => boot.rbac[boot.me.role]?.[t.perm]);
+          if (first) setActiveTab(first.id);
+        }
+        const firstAdminSub =
+          ADMIN_NAV_ITEMS.find((item) => boot.rbac[boot.me.role]?.[item.perm])?.sub ||
+          'cfg';
+        setAdminSub(firstAdminSub);
+      }
+
+      cloudHydratedRef.current = true;
+      setReady(true);
+    },
+    [],
+  );
+
+  // Detect backend runtime capabilities (standalone local SQLite vs Firebase cloud)
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const info = await fetchRuntimeInfo();
+        if (!active) return;
+        setStandaloneForced(Boolean(info.standaloneForced));
+        setLocalInitialized(Boolean(info.localInitialized));
+        setLocalDbPath(info.localDbPath || 'data/workspace.db');
+        const savedPref = getSavedModePreference();
+        const initialMode: BackendMode =
+          info.standaloneForced || !navigator.onLine || savedPref === 'local'
+            ? 'local'
+            : info.defaultMode || 'firebase';
+        setBackendMode(initialMode, false);
+        setBackendModeState(initialMode);
+      } catch {
+        if (!active) return;
+        const fallbackMode: BackendMode =
+          !navigator.onLine || getSavedModePreference() === 'local' ? 'local' : 'firebase';
+        setBackendMode(fallbackMode, false);
+        setBackendModeState(fallbackMode);
+      } finally {
+        if (active) setRuntimeLoaded(true);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Subscribe to Firebase Auth OR initialize Local SQLite auth gate
+  useEffect(() => {
+    if (!runtimeLoaded) return;
+    let active = true;
+
+    if (backendMode === 'local') {
+      setOnLocalUnauthorized(() => {
+        resetWorkspaceClientState();
+        setAuthError('Your local session expired. Please sign in again.');
+        setReady(true);
+      });
+      resetWorkspaceClientState();
+      (async () => {
+        try {
+          const st = await fetchLocalStatus();
+          if (!active) return;
+          setLocalInitialized(st.initialized);
+          setLocalDbPath(st.dbPath || 'data/workspace.db');
+        } catch {
+          // ignore status errors
+        }
+        await hydratePublicAppearance(() => active);
+        if (active) setReady(true);
+      })();
+      return () => {
+        active = false;
+        setOnLocalUnauthorized(null);
+      };
+    }
+
+    setOnLocalUnauthorized(null);
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      if (!active) return;
+
+      if (!fbUser) {
+        resetWorkspaceClientState();
+        await hydratePublicAppearance(() => active);
+        if (active) setReady(true);
+        return;
+      }
+
+      try {
+        const boot = await fetchWorkspaceBootstrap();
+        await applyBootstrap(boot, () => active);
+      } catch (err: unknown) {
+        if (!active) return;
+        const message =
+          err instanceof Error ? err.message : 'Unable to sign in to workspace.';
+        setAuthError(message);
+        cloudHydratedRef.current = false;
+        setSession(null);
+        await signOut(auth).catch(() => {});
+        setReady(true);
+      }
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [
+    runtimeLoaded,
+    backendMode,
+    resetWorkspaceClientState,
+    hydratePublicAppearance,
+    applyBootstrap,
+  ]);
+
+  // Theme application & system listener
+  useEffect(() => {
+    applyThemeToDom(config.theme, config.accentTheme);
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = () => {
+      if (config.theme === 'system') {
+        applyThemeToDom('system', config.accentTheme);
+      }
+    };
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, [config.theme, config.accentTheme]);
+
+  // Sync browser tab title with customizable app name
+  useEffect(() => {
+    document.title = (config.appName || '').trim() || DEFAULT_CONFIG.appName;
+  }, [config.appName]);
+
+  const runReceiptCloudSync = useCallback(
+    async (list: ReceiptRecord[]) => {
+      if (syncHideTimerRef.current) {
+        window.clearTimeout(syncHideTimerRef.current);
+        syncHideTimerRef.current = null;
+      }
+      const targetLabel = isLocalMode() ? 'local SQLite' : 'cloud';
+      setReceiptSync({
+        status: 'syncing',
+        count: list.length,
+        detail: `Saving ${list.length} receipt(s) to ${targetLabel}â€¦`,
+        visible: true,
+      });
+      try {
+        await persistReceipts(list).catch(() => {});
+        const res = await syncReceiptsToCloud(list);
+        const nowTime = new Date().toLocaleTimeString();
+        setReceiptSync({
+          status: 'synced',
+          count: res.count,
+          detail: `${res.count} receipt(s) saved to ${targetLabel}`,
+          updatedAt: nowTime,
+          visible: true,
+        });
+        syncHideTimerRef.current = window.setTimeout(() => {
+          setReceiptSync((cur) =>
+            cur.status === 'synced' ? { ...cur, visible: false } : cur,
+          );
+        }, 4500);
+      } catch (err: unknown) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : `Failed to save receipts to ${targetLabel}.`;
+        setReceiptSync({
+          status: 'error',
+          count: list.length,
+          detail: message,
+          visible: true,
+        });
+      }
+    },
+    [],
+  );
+
+  // Debounced persist receipts (cloud/SQLite + local blob cache)
+  useEffect(() => {
+    if (!cloudHydratedRef.current) return;
+    if (skipNextReceiptsSyncRef.current) {
+      skipNextReceiptsSyncRef.current = false;
+      return;
+    }
+    if (!session || !rbac[session.role]?.['act.edit']) return;
+    if (syncHideTimerRef.current) {
+      window.clearTimeout(syncHideTimerRef.current);
+      syncHideTimerRef.current = null;
+    }
+    setReceiptSync({
+      status: 'pending',
+      count: receipts.length,
+      detail: `Saving ${receipts.length} receipt(s) to ${isLocalMode() ? 'local SQLite' : 'cloud'}â€¦`,
+      visible: true,
+    });
+    const t = window.setTimeout(() => {
+      runReceiptCloudSync(receipts);
+    }, 700);
+    return () => window.clearTimeout(t);
+  }, [receipts, session, rbac, runReceiptCloudSync]);
+
+  // Debounced persist statements (cloud + local cache)
+  useEffect(() => {
+    if (!cloudHydratedRef.current) return;
+    if (skipNextStatementsSyncRef.current) {
+      skipNextStatementsSyncRef.current = false;
+      return;
+    }
+    if (!session || !rbac[session.role]?.['act.edit']) return;
+    const t = window.setTimeout(() => {
+      persistStatements(statements).catch(() => {});
+      syncStatementsToCloud(statements).catch((err: unknown) => {
+        notify(
+          err instanceof Error ? err.message : 'Failed to sync bank statements to cloud.',
+          'bad',
+        );
+      });
+    }, 600);
+    return () => window.clearTimeout(t);
+  }, [statements, session, rbac, notify]);
+
+  // Debounced persist vending workspace (cloud)
+  useEffect(() => {
+    if (!cloudHydratedRef.current) return;
+    if (skipNextVendingSyncRef.current) {
+      skipNextVendingSyncRef.current = false;
+      return;
+    }
+    if (!session || !rbac[session.role]?.['act.edit']) return;
+    const t = window.setTimeout(() => {
+      syncVendingToCloud(vendingData).catch((err: unknown) => {
+        notify(
+          err instanceof Error ? err.message : 'Failed to sync vending sales to cloud.',
+          'bad',
+        );
+      });
+    }, 600);
+    return () => window.clearTimeout(t);
+  }, [vendingData, session, rbac, notify]);
+
+  const logEvent = useCallback(
+    (
+      category: AuditCategory,
+      action: string,
+      detail: string,
+      status: AuditStatus = 'SUCCESS',
+    ) => {
+      if (isLocalMode() ? !session : !auth.currentUser) return;
+      recordCloudAudit(category, action, detail, status)
+        .then(({ auditEntry }) => {
+          appendAuditLocal(auditEntry);
+        })
+        .catch(() => {});
+    },
+    [appendAuditLocal, session],
+  );
+
+  const can = useCallback(
+    (perm: PermissionId): boolean => {
+      if (!session) return false;
+      return !!rbac[session.role]?.[perm];
+    },
+    [session, rbac],
+  );
+
+  // Ensure activeTab & adminSub remain permitted if RBAC changes live
+  useEffect(() => {
+    if (!session) return;
+    if (activeTab === 'admin') {
+      if (!can('tab.admin')) {
+        const fallback = NAV_TABS.find((t) => can(t.perm));
+        if (fallback) setActiveTab(fallback.id);
+      } else {
+        const curAdminPerm = ADMIN_NAV_ITEMS.find((item) => item.sub === adminSub)?.perm;
+        if (curAdminPerm && !can(curAdminPerm)) {
+          const firstAllowed = ADMIN_NAV_ITEMS.find((item) => can(item.perm));
+          if (firstAllowed) {
+            setAdminSub(firstAllowed.sub);
+          } else {
+            const fallback = NAV_TABS.find((t) => can(t.perm));
+            if (fallback) setActiveTab(fallback.id);
+          }
+        }
+      }
+      return;
+    }
+    const curPerm = NAV_TABS.find((t) => t.id === activeTab)?.perm;
+    if (curPerm && !can(curPerm)) {
+      const fallback = NAV_TABS.find((t) => can(t.perm));
+      if (fallback) setActiveTab(fallback.id);
+    }
+  }, [session, rbac, activeTab, adminSub, can]);
+
+  // Idle timeout auto-logout
+  useEffect(() => {
+    if (!session || !config.timeoutMins || config.timeoutMins <= 0) return;
+    const ms = config.timeoutMins * 60 * 1000;
+    let lastPing = Date.now();
+
+    const bump = () => {
+      lastPing = Date.now();
+    };
+    const timer = window.setInterval(() => {
+      if (Date.now() - lastPing > ms) {
+        logEvent(
+          'AUTH',
+          'Session timed out',
+          `Auto-logged out after ${config.timeoutMins} min idle`,
+          'WARNING',
+        );
+        if (isLocalMode()) {
+          localLogout().finally(() => {
+            resetWorkspaceClientState();
+            setReady(true);
+          });
+        } else {
+          signOut(auth).catch(() => {});
+        }
+        notify('Session timed out due to inactivity.', 'bad');
+      }
+    }, 15000);
+
+    ['mousedown', 'keydown', 'touchstart'].forEach((ev) =>
+      window.addEventListener(ev, bump, { passive: true }),
+    );
+    return () => {
+      window.clearInterval(timer);
+      ['mousedown', 'keydown', 'touchstart'].forEach((ev) =>
+        window.removeEventListener(ev, bump),
+      );
+    };
+  }, [session, config.timeoutMins, logEvent, notify, resetWorkspaceClientState]);
+
+  const setThemeMode = (mode: ThemeMode) => {
+    const next = { ...config, theme: mode };
+    setConfig(next);
+    if (session && can('act.manageConfig')) {
+      saveCloudConfig(next, `Theme set to ${mode}`)
+        .then(({ auditEntry }) => appendAuditLocal(auditEntry))
+        .catch(() => {});
+    } else if (session) {
+      logEvent('CONFIG', 'Theme switched', `Theme set to ${mode}`);
+    }
+  };
+
+  const cycleTheme = () => {
+    const order: ThemeMode[] = ['light', 'dark', 'system'];
+    const next = order[(order.indexOf(config.theme) + 1) % order.length];
+    setThemeMode(next);
+  };
+
+  const setAccentTheme = (accent: AccentTheme) => {
+    const next = { ...config, accentTheme: accent };
+    setConfig(next);
+    if (session && can('act.manageConfig')) {
+      lsDel('oh_user_accent_v1');
+      saveCloudConfig(next, `Color theme switched to ${accent}`)
+        .then(({ auditEntry }) => appendAuditLocal(auditEntry))
+        .catch(() => {});
+    } else {
+      lsSet('oh_user_accent_v1', accent);
+      if (session) {
+        logEvent('CONFIG', 'Color theme switched', `Color theme set to ${accent}`);
+      }
+    }
+  };
+
+  const toggleAccentTheme = () => {
+    const next: AccentTheme = config.accentTheme === 'komas' ? 'teal' : 'komas';
+    setAccentTheme(next);
+  };
+
+  const handleGoogleLogin = async (): Promise<string | null> => {
+    setAuthError(null);
+    try {
+      await signInWithPopup(auth, googleAuthProvider);
+      return null;
+    } catch (err: unknown) {
+      const e = err as { code?: string; message?: string };
+      if (
+        e?.code === 'auth/popup-closed-by-user' ||
+        e?.code === 'auth/cancelled-popup-request'
+      ) {
+        return null;
+      }
+      if (e?.code === 'auth/popup-blocked') {
+        return 'Pop-up was blocked by your browser. Allow pop-ups and try again.';
+      }
+      return e?.message || 'Google sign-in failed.';
+    }
+  };
+
+  const handleSwitchBackendMode = (nextMode: BackendMode) => {
+    if (standaloneForced && nextMode !== 'local') return;
+    setAuthError(null);
+    setReady(false);
+    setBackendMode(nextMode, true);
+    setBackendModeState(nextMode);
+  };
+
+  const handleLocalSetupAdmin = async (input: {
+    username: string;
+    name: string;
+    password: string;
+  }): Promise<string | null> => {
+    setAuthError(null);
+    try {
+      await localSetupAdmin(input);
+      setLocalInitialized(true);
+      const boot = await fetchWorkspaceBootstrap();
+      await applyBootstrap(boot);
+      return null;
+    } catch (err: unknown) {
+      return err instanceof Error ? err.message : 'Local setup failed.';
+    }
+  };
+
+  const handleLocalLogin = async (input: {
+    username: string;
+    password: string;
+  }): Promise<string | null> => {
+    setAuthError(null);
+    try {
+      await localLogin(input);
+      const boot = await fetchWorkspaceBootstrap();
+      await applyBootstrap(boot);
+      return null;
+    } catch (err: unknown) {
+      return err instanceof Error ? err.message : 'Local sign-in failed.';
+    }
+  };
+
+  const handleLocalRegister = async (input: {
+    username: string;
+    name: string;
+    password: string;
+  }): Promise<string | null> => {
+    setAuthError(null);
+    try {
+      await localRegister(input);
+      const boot = await fetchWorkspaceBootstrap();
+      await applyBootstrap(boot);
+      return null;
+    } catch (err: unknown) {
+      return err instanceof Error ? err.message : 'Account registration failed.';
+    }
+  };
+
+  const handleCreateLocalUser = async (input: {
+    username: string;
+    name: string;
+    role: RoleId;
+    password: string;
+  }) => {
+    const res = await createLocalUser(input);
+    setUsers((prev) => [...prev, res.user]);
+    appendAuditLocal(res.auditEntry);
+    notify(`Created local account "${res.user.username}".`, 'ok');
+  };
+
+  const handleResetLocalUserPassword = async (
+    uid: string,
+    username: string,
+    newPassword: string,
+  ) => {
+    const res = await resetLocalUserPassword(uid, username, newPassword);
+    setUsers((prev) => prev.map((u) => (u.id === uid ? res.user : u)));
+    appendAuditLocal(res.auditEntry);
+    notify(`Password updated for ${username}.`, 'ok');
+  };
+
+  const handleChangeLocalPassword = async (
+    currentPassword: string,
+    newPassword: string,
+  ) => {
+    const res = await changeLocalOwnPassword(currentPassword, newPassword);
+    appendAuditLocal(res.auditEntry);
+    notify('Your local password was updated.', 'ok');
+  };
+
+  const handleDownloadLocalBackup = async () => {
+    const payload = await fetchLocalBackupJson();
+    const fn = `Transfer-Package_${new Date().toISOString().slice(0, 10)}.json`;
+    triggerDownload(fn, JSON.stringify(payload, null, 2));
+    logExport('Downloaded local transfer package (.json)', fn);
+    notify(`Downloaded ${fn}.`, 'ok');
+  };
+
+  const handleDownloadLocalSqlite = async () => {
+    const { filename, blob } = await downloadLocalSqliteDb();
+    triggerDownload(filename, blob);
+    logExport('Downloaded local SQLite snapshot (.db)', filename);
+    notify(`Downloaded ${filename}.`, 'ok');
+  };
+
+  const handleImportLocalTransfer = async (
+    bundle: unknown,
+    mode: 'merge' | 'replace',
+    includeSettings: boolean,
+  ): Promise<LocalTransferImportResult> => {
+    const res = await importLocalTransferBundle(bundle, mode, includeSettings);
+    const boot = await fetchWorkspaceBootstrap();
+    await applyBootstrap(boot, undefined, { preserveRoute: true });
+    notify(
+      mode === 'replace'
+        ? 'Replaced local workspace from transfer package.'
+        : 'Merged transfer package into local SQLite.',
+      'ok',
+    );
+    return res;
+  };
+
+  const handlePushLocalToCloud = async (
+    mode: 'merge' | 'replace',
+  ): Promise<CloudPushSummary> => {
+    const res = await pushLocalWorkspaceToCloud(mode);
+    notify(`Pushed local workspace to Cloud as ${res.cloudUser}.`, 'ok');
+    return res;
+  };
+
+  const handlePullCloudToLocal = async (
+    mode: 'merge' | 'replace',
+    includeSettings: boolean,
+  ): Promise<CloudPullSummary> => {
+    const res = await pullCloudWorkspaceToLocal(mode, includeSettings);
+    const boot = await fetchWorkspaceBootstrap();
+    await applyBootstrap(boot, undefined, { preserveRoute: true });
+    notify(`Pulled Cloud data into local SQLite (${res.mode}).`, 'ok');
+    return res;
+  };
+
+  const handleLogout = async () => {
+    if (session) {
+      await recordCloudAudit(
+        'AUTH',
+        'User signed out',
+        `${session.username} signed out`,
+        'SUCCESS',
+      ).catch(() => {});
+    }
+    setShowProfile(false);
+    if (isLocalMode()) {
+      await localLogout();
+      resetWorkspaceClientState();
+      setReady(true);
+    } else {
+      await signOut(auth).catch(() => {});
+    }
+  };
+
+  const guardExport = () => {
+    if (can('act.export')) return true;
+    if (config.logDenied) {
+      logEvent(
+        'RBAC',
+        'Export denied',
+        `${session?.username} attempted to export without permission`,
+        'DENIED',
+      );
+    }
+    notify('Your role does not have permission to download exports.', 'bad');
+    return false;
+  };
+
+  const guardDelete = (detail: string) => {
+    if (can('act.delete')) return true;
+    if (config.logDenied) {
+      logEvent(
+        'RBAC',
+        'Delete denied',
+        `${session?.username} attempted to ${detail}`,
+        'DENIED',
+      );
+    }
+    notify('Your role does not have permission to delete records.', 'bad');
+    return false;
+  };
+
+  const logExport = (action: string, detail: string) => {
+    if (config.logExports) {
+      logEvent('EXPORT', action, detail, 'SUCCESS');
+    }
+  };
+
+  const sortCatalogList = (list: CatalogProduct[]): CatalogProduct[] =>
+    list
+      .slice()
+      .sort(
+        (a, b) =>
+          a.name.localeCompare(b.name) ||
+          a.sizeLabel.localeCompare(b.sizeLabel) ||
+          a.id - b.id,
+      );
+
+  const handleCreateProduct = async (input: CatalogProductInput): Promise<CatalogProduct> => {
+    const res = await createCatalogProduct(input);
+    setProducts((prev) => sortCatalogList([...prev.filter((p) => p.id !== res.product.id), res.product]));
+    appendAuditLocal(res.auditEntry);
+    notify(`Registered "${res.product.name} (${res.product.sizeLabel})" in catalog.`, 'ok');
+    return res.product;
+  };
+
+  const handleUpdateProduct = async (
+    id: number,
+    input: CatalogProductInput,
+  ): Promise<CatalogProduct> => {
+    const res = await updateCatalogProduct(id, input);
+    setProducts((prev) => sortCatalogList(prev.map((p) => (p.id === id ? res.product : p))));
+    appendAuditLocal(res.auditEntry);
+    notify(`Updated "${res.product.name}".`, 'ok');
+    return res.product;
+  };
+
+  const handleDeleteProduct = async (id: number, label: string): Promise<void> => {
+    const res = await deleteCatalogProduct(id, label);
+    setProducts((prev) => prev.filter((p) => p.id !== id));
+    setReceipts((prev) =>
+      prev.map((r) => ({
+        ...r,
+        items: r.items.map((it) => ({
+          ...it,
+          catalogProductId: it.catalogProductId === id ? undefined : it.catalogProductId,
+          breakdown: it.breakdown?.map((b) =>
+            b.catalogProductId === id ? { ...b, catalogProductId: undefined } : b,
+          ),
+        })),
+      })),
+    );
+    appendAuditLocal(res.auditEntry);
+    notify(`Deleted "${label}" from catalog.`, 'ok');
+  };
+
+  const handleBulkImportProducts = async (
+    items: CatalogProductInput[],
+  ): Promise<{ createdCount: number; updatedCount: number }> => {
+    const res = await bulkImportCatalogProducts(items);
+    setProducts(sortCatalogList(res.products || []));
+    appendAuditLocal(res.auditEntry);
+    notify(
+      `Imported ${res.createdCount} new product(s)${
+        res.updatedCount > 0 ? ` and updated ${res.updatedCount}` : ''
+      }.`,
+      'ok',
+    );
+    return { createdCount: res.createdCount, updatedCount: res.updatedCount };
+  };
+
+  const handleMergeProducts = async (
+    targetId: number,
+    sourceIds: number[],
+  ): Promise<{ updatedReceiptsCount: number }> => {
+    const res = await mergeCatalogProducts(targetId, sourceIds);
+    setProducts(sortCatalogList(res.products || []));
+    appendAuditLocal(res.auditEntry);
+    const removedSet = new Set(res.removedIds || sourceIds);
+    setReceipts((prev) =>
+      prev.map((r) => ({
+        ...r,
+        items: r.items.map((it) => ({
+          ...it,
+          catalogProductId:
+            it.catalogProductId != null && removedSet.has(it.catalogProductId)
+              ? res.target.id
+              : it.catalogProductId,
+          breakdown: it.breakdown?.map((b) =>
+            b.catalogProductId != null && removedSet.has(b.catalogProductId)
+              ? { ...b, catalogProductId: res.target.id }
+              : b,
+          ),
+        })),
+      })),
+    );
+    setVendingData((prev) => {
+      const nextMaps = { ...(prev.mappings || {}) };
+      let changed = false;
+      Object.entries(nextMaps).forEach(([k, v]) => {
+        if (typeof v === 'string' && v.startsWith('__cat__:')) {
+          const cid = Number(v.slice('__cat__:'.length));
+          if (removedSet.has(cid)) {
+            nextMaps[k] = `__cat__:${res.target.id}`;
+            changed = true;
+          }
+        } else if (typeof v === 'string' && v.startsWith('cat:')) {
+          const cid = Number(v.slice('cat:'.length));
+          if (removedSet.has(cid)) {
+            nextMaps[k] = `cat:${res.target.id}`;
+            changed = true;
+          }
+        }
+      });
+      return changed ? { ...prev, mappings: nextMaps } : prev;
+    });
+    notify(
+      `Merged ${sourceIds.length} duplicate(s) into "${res.target.name}" (${res.updatedReceiptsCount} receipt(s) relinked).`,
+      'ok',
+    );
+    return { updatedReceiptsCount: res.updatedReceiptsCount };
+  };
+
+  const handleUpdateDismissedLegacyKeys = useCallback(
+    async (nextKeys: string[], detail?: string): Promise<void> => {
+      const prev = dismissedLegacyKeys;
+      setDismissedLegacyKeys(nextKeys);
+      try {
+        const res = await saveDismissedLegacyKeys(nextKeys, detail);
+        setDismissedLegacyKeys(res.dismissedLegacyKeys || nextKeys);
+        appendAuditLocal(res.auditEntry);
+      } catch (err: unknown) {
+        setDismissedLegacyKeys(prev);
+        throw err;
+      }
+    },
+    [dismissedLegacyKeys, appendAuditLocal],
+  );
+
+  const handleLearnCatalogAliases = useCallback(
+    async (
+      updates: Array<{
+        catalogProductId: number;
+        supplierAliases?: string[];
+        vendingAliases?: string[];
+      }>,
+    ) => {
+      if (!can('act.manageProducts') || updates.length === 0) return;
+      const grouped = new Map<
+        number,
+        { supplier: Set<string>; vending: Set<string> }
+      >();
+      for (const u of updates) {
+        if (!u.catalogProductId) continue;
+        let entry = grouped.get(u.catalogProductId);
+        if (!entry) {
+          entry = { supplier: new Set(), vending: new Set() };
+          grouped.set(u.catalogProductId, entry);
+        }
+        (u.supplierAliases || []).forEach((a) => {
+          const t = a.trim();
+          if (t) entry!.supplier.add(t);
+        });
+        (u.vendingAliases || []).forEach((a) => {
+          const t = a.trim();
+          if (t) entry!.vending.add(t);
+        });
+      }
+
+      let learnedCount = 0;
+      for (const [id, entry] of grouped.entries()) {
+        const existing = productsRef.current.find((p) => p.id === id);
+        if (!existing) continue;
+
+        const existingSupNorm = new Set(
+          (existing.supplierAliases || []).map((a) => normCatalogText(a)),
+        );
+        const existingVendNorm = new Set(
+          (existing.vendingAliases || []).map((a) => normCatalogText(a)),
+        );
+
+        const newSup = [...entry.supplier].filter((a) => {
+          const k = normCatalogText(a);
+          if (!k || existingSupNorm.has(k)) return false;
+          existingSupNorm.add(k);
+          return true;
+        });
+        const newVend = [...entry.vending].filter((a) => {
+          const k = normCatalogText(a);
+          if (!k || existingVendNorm.has(k)) return false;
+          existingVendNorm.add(k);
+          return true;
+        });
+
+        if (newSup.length === 0 && newVend.length === 0) continue;
+
+        try {
+          const res = await updateCatalogProduct(id, {
+            name: existing.name,
+            sizeLabel: existing.sizeLabel,
+            brand: existing.brand,
+            categoryGroup: existing.categoryGroup,
+            subCategory: existing.subCategory,
+            defaultPack: existing.defaultPack,
+            barcode: existing.barcode,
+            supplierAliases: [...(existing.supplierAliases || []), ...newSup],
+            vendingAliases: [...(existing.vendingAliases || []), ...newVend],
+            active: existing.active,
+            notes: existing.notes,
+          });
+          productsRef.current = sortCatalogList(
+            productsRef.current.map((p) => (p.id === id ? res.product : p)),
+          );
+          setProducts((prev) =>
+            sortCatalogList(prev.map((p) => (p.id === id ? res.product : p))),
+          );
+          appendAuditLocal(res.auditEntry);
+          learnedCount += newSup.length + newVend.length;
+        } catch {
+          // Keep workspace link intact if catalog alias sync fails transiently
+        }
+      }
+
+      if (learnedCount > 0) {
+        notify(
+          `Saved ${learnedCount} product alias${learnedCount === 1 ? '' : 'es'} to Master Catalog.`,
+          'ok',
+        );
+      }
+    },
+    [can, appendAuditLocal, notify],
+  );
+
+  if (!ready) return null;
+
+  if (!session) {
+    return (
+      <>
+        <LoginGate
+          appName={config.appName}
+          theme={config.theme}
+          accentTheme={config.accentTheme}
+          themeEnabled={config.themeEnabled}
+          logoSrc={logoSrc}
+          envLabel={config.envLabel}
+          authError={authError}
+          backendMode={backendMode}
+          standaloneForced={standaloneForced}
+          localInitialized={localInitialized}
+          localDbPath={localDbPath}
+          onCycleTheme={cycleTheme}
+          onToggleAccentTheme={toggleAccentTheme}
+          onSwitchBackendMode={handleSwitchBackendMode}
+          onGoogleLogin={handleGoogleLogin}
+          onLocalSetupAdmin={handleLocalSetupAdmin}
+          onLocalLogin={handleLocalLogin}
+          onLocalRegister={handleLocalRegister}
+        />
+        {toast && (
+          <div
+            role="status"
+            className={`fixed bottom-4 right-4 z-50 oh-panel rounded-xl px-4 py-2.5 text-sm shadow-lg ${
+              toast.tone === 'bad'
+                ? 'border-[var(--bad)] text-[var(--bad)]'
+                : 'border-[var(--ok)] text-[var(--ok)]'
+            }`}
+          >
+            {toast.msg}
+          </div>
+        )}
+      </>
+    );
+  }
+
+  const canEdit = can('act.edit');
+  const pendingCount = users.filter((u) => u.role === 'guest' && u.active).length;
+
+  return (
+    <div className="min-h-screen flex flex-col lg:flex-row">
+      <SidebarNav
+        appName={config.appName}
+        activeTab={activeTab}
+        adminSub={adminSub}
+        session={session}
+        theme={config.theme}
+        accentTheme={config.accentTheme}
+        themeEnabled={config.themeEnabled}
+        logoSrc={logoSrc}
+        pendingCount={can('act.manageUsers') ? pendingCount : 0}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+        can={can}
+        onSelectTab={setActiveTab}
+        onSelectAdminSub={setAdminSub}
+        onCycleTheme={cycleTheme}
+        onToggleAccentTheme={toggleAccentTheme}
+        onOpenProfile={() => setShowProfile(true)}
+        onLogout={handleLogout}
+      />
+
+      <div className="flex-1 min-w-0 flex flex-col">
+        {!canEdit && (
+          <div
+            role="status"
+            className="bg-[var(--warnbg)] border-b border-[var(--warn)] px-4 py-2 text-xs text-[var(--warn)]"
+          >
+            <div className="max-w-[1140px] mx-auto">
+              {session.role === 'guest' ? (
+                <>
+                  <strong>Guest Mode (View-Only) Â· Pending Admin Approval:</strong> You can browse existing workspace tabs, but uploading files, editing records, running AI reading, exporting, and Admin tools are locked until an Admin approves your account.
+                </>
+              ) : (
+                <>
+                  <strong>View-Only Access:</strong> Your role ({ROLE_LABELS[session.role]}) does not include editing permissions.
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        <main className="flex-1 min-w-0">
+        {activeTab === 'receipts' && can('tab.receipts') && (
+          <ReceiptsTab
+            receipts={receipts}
+            setReceipts={setReceipts}
+            products={products}
+            aiReady={aiReady}
+            currency={config.currency}
+            logoSrc={logoSrc}
+            restoredCount={restoredCount}
+            canEdit={canEdit}
+            canManageProducts={can('act.manageProducts')}
+            canExport={can('act.export')}
+            canDelete={can('act.delete')}
+            onCreateCatalogProduct={handleCreateProduct}
+            onOpenProductsTab={() => setActiveTab('products')}
+            onGuardExport={guardExport}
+            onGuardDelete={guardDelete}
+            onLogData={(a, d, st) => logEvent('DATA', a, d, st || 'SUCCESS')}
+            onLogExport={logExport}
+            settingsEpoch={settingsEpoch}
+            syncInfo={receiptSync}
+            onRetrySync={() => runReceiptCloudSync(receipts)}
+          />
+        )}
+
+        {activeTab === 'products' && can('tab.products') && (
+          <ProductsTab
+            products={products}
+            receipts={receipts}
+            archives={archives}
+            vendingData={vendingData}
+            reportPrefs={reportPrefs}
+            dismissedLegacyKeys={dismissedLegacyKeys}
+            canManage={can('act.manageProducts')}
+            canExport={can('act.export')}
+            onGuardExport={guardExport}
+            onCreateProduct={handleCreateProduct}
+            onUpdateProduct={handleUpdateProduct}
+            onDeleteProduct={handleDeleteProduct}
+            onBulkImportProducts={handleBulkImportProducts}
+            onMergeProducts={handleMergeProducts}
+            onUpdateDismissedLegacyKeys={handleUpdateDismissedLegacyKeys}
+            onLearnCatalogAliases={handleLearnCatalogAliases}
+            onLogData={(a, d, st) => logEvent('DATA', a, d, st || 'SUCCESS')}
+            onLogExport={logExport}
+          />
+        )}
+
+        {activeTab === 'statements' && can('tab.statements') && (
+          <StatementsTab
+            statements={statements}
+            setStatements={setStatements}
+            aiReady={aiReady}
+            currency={config.currency}
+            logoSrc={logoSrc}
+            canEdit={canEdit}
+            canExport={can('act.export')}
+            canDelete={can('act.delete')}
+            onGuardExport={guardExport}
+            onGuardDelete={guardDelete}
+            onLogData={(a, d, st) => logEvent('DATA', a, d, st || 'SUCCESS')}
+            onLogExport={logExport}
+            settingsEpoch={settingsEpoch}
+          />
+        )}
+
+        {activeTab === 'vending' && can('tab.vending') && (
+          <VendingTab
+            receipts={receipts}
+            products={products}
+            vendingData={vendingData}
+            setVendingData={setVendingData}
+            aiReady={aiReady}
+            currency={config.currency}
+            canEdit={canEdit}
+            canManageProducts={can('act.manageProducts')}
+            canExport={can('act.export')}
+            canDelete={can('act.delete')}
+            onLearnCatalogAliases={handleLearnCatalogAliases}
+            onGuardExport={guardExport}
+            onGuardDelete={guardDelete}
+            onLogData={(a, d, st) => logEvent('DATA', a, d, st || 'SUCCESS')}
+            onLogExport={logExport}
+          />
+        )}
+
+        {activeTab === 'stock' && can('tab.stock') && (
+          <StockTab
+            receipts={receipts}
+            setReceipts={setReceipts}
+            products={products}
+            vendingData={vendingData}
+            setVendingData={setVendingData}
+            archives={archives}
+            aiReady={aiReady}
+            currency={config.currency}
+            canEdit={canEdit}
+            canManageProducts={can('act.manageProducts')}
+            canExport={can('act.export')}
+            onLearnCatalogAliases={handleLearnCatalogAliases}
+            onGuardExport={guardExport}
+            onLogData={(a, d, st) => logEvent('DATA', a, d, st || 'SUCCESS')}
+            onLogExport={logExport}
+          />
+        )}
+
+        {activeTab === 'match' && can('tab.match') && (
+          <MatchTab
+            receipts={receipts}
+            statements={statements}
+            currency={config.currency}
+            canExport={can('act.export')}
+            onGuardExport={guardExport}
+            onLogExport={logExport}
+          />
+        )}
+
+        {activeTab === 'reports' && can('tab.reports') && (
+          <ReportsTab
+            receipts={receipts}
+            statements={statements}
+            vendingData={vendingData}
+            products={products}
+            archives={archives}
+            reportPrefs={reportPrefs}
+            currency={config.currency}
+            canEdit={canEdit}
+            canDelete={can('act.delete')}
+            canExport={can('act.export')}
+            onGuardExport={guardExport}
+            onUpdateReportPrefs={async (nextPrefs, detail) => {
+              const prevPrefs = reportPrefs;
+              setReportPrefs(nextPrefs);
+              try {
+                const res = await saveCloudReportPrefs(nextPrefs, detail);
+                setReportPrefs(res.reportPrefs);
+                appendAuditLocal(res.auditEntry);
+                notify('Report preferences saved.', 'ok');
+              } catch (err: unknown) {
+                setReportPrefs(prevPrefs);
+                const msg =
+                  err instanceof Error ? err.message : 'Failed to save report preferences.';
+                notify(msg, 'bad');
+                throw err;
+              }
+            }}
+            onArchiveWorkspace={async (label, resetActive, carryForwardStock = true) => {
+              const res = await archiveWorkspaceInCloud(label, resetActive, carryForwardStock);
+              setArchives((prev) => [res.archive, ...prev]);
+              appendAuditLocal(res.auditEntry);
+              if (res.resetActive) {
+                const nextVend: VendingWorkspaceData = res.nextVending || {
+                  sales: [],
+                  filePurchases: [],
+                  mappings: {},
+                  stockEdits: {},
+                };
+                skipNextReceiptsSyncRef.current = true;
+                skipNextStatementsSyncRef.current = true;
+                skipNextVendingSyncRef.current = true;
+                setReceipts([]);
+                setStatements([]);
+                setVendingData(nextVend);
+                setRestoredCount(0);
+                persistReceipts([]).catch(() => {});
+                persistStatements([]).catch(() => {});
+                saveVendingMappings(nextVend.mappings);
+                saveVendingStockEdits(nextVend.stockEdits);
+                saveStoredPurchaseFiles(nextVend.filePurchases);
+                const storageLabel = isLocalMode() ? 'local SQLite storage' : 'cloud storage';
+                setReceiptSync({
+                  status: 'synced',
+                  count: 0,
+                  detail:
+                    res.carriedSkuCount > 0
+                      ? `Workspace reset Â· ${res.carriedSkuCount} SKU(s) retained as opening stock`
+                      : `Workspace reset Â· batch archived in ${storageLabel}`,
+                  updatedAt: new Date().toLocaleTimeString(),
+                  visible: true,
+                });
+                notify(
+                  res.carriedSkuCount > 0
+                    ? `Batch archived. Workspace reset & retained ${res.carriedSkuCount} SKU(s) (${res.carriedTotalUnits} units) as opening stock.`
+                    : `Batch archived to ${storageLabel} and workspace reset for fresh entries.`,
+                  'ok',
+                );
+              } else {
+                notify(
+                  isLocalMode()
+                    ? 'Snapshot saved to local SQLite archive history.'
+                    : 'Snapshot saved to cloud archive history.',
+                  'ok',
+                );
+              }
+            }}
+            onDeleteArchive={async (id, label) => {
+              const res = await deleteCloudArchive(id);
+              setArchives((prev) => prev.filter((a) => a.id !== id));
+              appendAuditLocal(res.auditEntry);
+              notify(`Removed archived batch "${label}".`, 'ok');
+            }}
+            onLogExport={logExport}
+          />
+        )}
+
+        {activeTab === 'remarks' && can('tab.remarks') && (
+          <RemarksTab
+            remarks={remarks}
+            currentUserEmail={session.username}
+            canEdit={canEdit}
+            canDelete={can('act.delete')}
+            onSaveRemarks={async (nextItems, detail) => {
+              const prev = remarks;
+              setRemarks(nextItems);
+              try {
+                const res = await saveCloudRemarks(nextItems, detail);
+                setRemarks(res.remarks);
+                appendAuditLocal(res.auditEntry);
+                notify('Remarks saved.', 'ok');
+              } catch (err: unknown) {
+                setRemarks(prev);
+                const msg =
+                  err instanceof Error ? err.message : 'Failed to save remarks.';
+                notify(msg, 'bad');
+                throw err;
+              }
+            }}
+          />
+        )}
+
+        {activeTab === 'admin' && can('tab.admin') && (
+          <AdminTab
+            session={session}
+            config={config}
+            logoSrc={logoSrc}
+            users={users}
+            rbac={rbac}
+            raci={raci}
+            audit={audit}
+            receipts={receipts}
+            statements={statements}
+            vendingSales={vendingData.sales}
+            adminSub={adminSub}
+            onChangeAdminSub={setAdminSub}
+            can={can}
+            onUpdateConfig={(next, detail) => {
+              setConfig(next);
+              saveCloudConfig(next, detail)
+                .then(({ auditEntry }) => appendAuditLocal(auditEntry))
+                .catch((err: unknown) =>
+                  notify(
+                    err instanceof Error ? err.message : 'Failed to save configuration.',
+                    'bad',
+                  ),
+                );
+            }}
+            onUpdateLogo={(dataUrl) => {
+              setLogoSrc(dataUrl);
+              saveCloudLogo(dataUrl)
+                .then(({ auditEntry }) => appendAuditLocal(auditEntry))
+                .catch((err: unknown) =>
+                  notify(
+                    err instanceof Error ? err.message : 'Failed to save logo.',
+                    'bad',
+                  ),
+                );
+            }}
+            onUpdateUserRole={(uid, email, nextRole) => {
+              const prevUsers = users;
+              setUsers((cur) =>
+                cur.map((u) => (u.id === uid ? { ...u, role: nextRole } : u)),
+              );
+              updateCloudUser(uid, {
+                role: nextRole,
+                action: 'User role changed',
+                detail: `${email} changed to ${ROLE_LABELS[nextRole]}`,
+              })
+                .then(({ user, auditEntry }) => {
+                  setUsers((cur) => cur.map((u) => (u.id === uid ? user : u)));
+                  appendAuditLocal(auditEntry);
+                  notify(`${email} role set to ${ROLE_LABELS[nextRole]}.`, 'ok');
+                })
+                .catch((err: unknown) => {
+                  setUsers(prevUsers);
+                  notify(
+                    err instanceof Error ? err.message : 'Failed to update user role.',
+                    'bad',
+                  );
+                });
+            }}
+            onToggleUserActive={(uid, email, nextActive) => {
+              const prevUsers = users;
+              setUsers((cur) =>
+                cur.map((u) => (u.id === uid ? { ...u, active: nextActive } : u)),
+              );
+              updateCloudUser(uid, {
+                active: nextActive,
+                action: nextActive ? 'User enabled' : 'User disabled',
+                detail: `${email} ${nextActive ? 'enabled' : 'disabled'}`,
+                status: nextActive ? 'SUCCESS' : 'WARNING',
+              })
+                .then(({ user, auditEntry }) => {
+                  setUsers((cur) => cur.map((u) => (u.id === uid ? user : u)));
+                  appendAuditLocal(auditEntry);
+                  notify(`${email} ${nextActive ? 'enabled' : 'disabled'}.`, 'ok');
+                })
+                .catch((err: unknown) => {
+                  setUsers(prevUsers);
+                  notify(
+                    err instanceof Error ? err.message : 'Failed to update user status.',
+                    'bad',
+                  );
+                });
+            }}
+            onDeleteUser={(uid, email) => {
+              const prevUsers = users;
+              setUsers((cur) => cur.filter((u) => u.id !== uid));
+              deleteCloudUser(uid, email)
+                .then(({ auditEntry }) => {
+                  appendAuditLocal(auditEntry);
+                  notify(`Removed ${email}.`, 'ok');
+                })
+                .catch((err: unknown) => {
+                  setUsers(prevUsers);
+                  notify(
+                    err instanceof Error ? err.message : 'Failed to remove user.',
+                    'bad',
+                  );
+                });
+            }}
+            onUpdateRbac={(next, detail) => {
+              setRbac(next);
+              saveCloudRbac(next, detail)
+                .then(({ rbac: savedRbac, auditEntry }) => {
+                  setRbac(savedRbac);
+                  appendAuditLocal(auditEntry);
+                })
+                .catch((err: unknown) =>
+                  notify(
+                    err instanceof Error ? err.message : 'Failed to save RBAC rules.',
+                    'bad',
+                  ),
+                );
+            }}
+            onUpdateRaci={(nextRaci, nextRbac, detail) => {
+              const prevRaci = raci;
+              const prevRbac = rbac;
+              setRaci(nextRaci);
+              if (nextRbac) setRbac(nextRbac);
+              saveCloudRaci(nextRaci, nextRbac, detail)
+                .then(({ raci: savedRaci, rbac: savedRbac, auditEntry }) => {
+                  setRaci(savedRaci);
+                  if (savedRbac) setRbac(savedRbac);
+                  appendAuditLocal(auditEntry);
+                })
+                .catch((err: unknown) => {
+                  setRaci(prevRaci);
+                  if (nextRbac) setRbac(prevRbac);
+                  notify(
+                    err instanceof Error ? err.message : 'Failed to save RACI matrix.',
+                    'bad',
+                  );
+                });
+            }}
+            onClearAudit={() => {
+              clearCloudAudit()
+                .then(({ auditEntry }) => {
+                  setAudit([auditEntry]);
+                  notify('Audit log cleared.', 'ok');
+                })
+                .catch((err: unknown) =>
+                  notify(
+                    err instanceof Error ? err.message : 'Failed to clear audit log.',
+                    'bad',
+                  ),
+                );
+            }}
+            onLog={(cat, a, d, st) => logEvent(cat, a, d, st || 'SUCCESS')}
+            onAiStatusChanged={() => {
+              setAiReady(aiSample.hasKey());
+              syncAiStatus();
+            }}
+            onSettingsRestored={() => {
+              setSettingsEpoch((x) => x + 1);
+            }}
+            onResetAllData={async ({ includeArchives, clearLocalRules }) => {
+              const res = await resetAllWorkspaceDataInCloud({ includeArchives });
+              skipNextReceiptsSyncRef.current = true;
+              skipNextStatementsSyncRef.current = true;
+              skipNextVendingSyncRef.current = true;
+              setReceipts([]);
+              setStatements([]);
+              setVendingData({
+                sales: [],
+                filePurchases: [],
+                mappings: {},
+                stockEdits: {},
+              });
+              setRestoredCount(0);
+              if (res.includeArchives) {
+                setArchives([]);
+              }
+              appendAuditLocal(res.auditEntry);
+              persistReceipts([]).catch(() => {});
+              persistStatements([]).catch(() => {});
+              saveVendingMappings({});
+              saveVendingStockEdits({});
+              saveStoredPurchaseFiles([]);
+              if (clearLocalRules) {
+                lsDel('rc_memory');
+                lsDel('rc_brands');
+                lsDel('rc_brands_dismissed');
+                lsDel('bs_branches');
+                lsDel('bs_rules');
+                setSettingsEpoch((x) => x + 1);
+              }
+              setReceiptSync({
+                status: 'synced',
+                count: 0,
+                detail: `All workspace data reset in ${isLocalMode() ? 'local SQLite' : 'cloud storage'}`,
+                updatedAt: new Date().toLocaleTimeString(),
+                visible: true,
+              });
+              notify('All workspace data has been reset.', 'ok');
+            }}
+            onClearMonthData={async ({ month, clearReceipts, clearStatements, clearSales }) => {
+              const res = await clearWorkspaceMonthInCloud({
+                month,
+                clearReceipts,
+                clearStatements,
+                clearSales,
+              });
+              if (clearReceipts) {
+                const nextReceipts = receipts.filter(
+                  (r) => String(r.d?.date || '').trim().slice(0, 7) !== month,
+                );
+                if (nextReceipts.length !== receipts.length) {
+                  skipNextReceiptsSyncRef.current = true;
+                  setReceipts(nextReceipts);
+                  setRestoredCount(nextReceipts.length);
+                  persistReceipts(nextReceipts).catch(() => {});
+                  setReceiptSync({
+                    status: 'synced',
+                    count: nextReceipts.length,
+                    detail: `Cleared ${month} receipts Â· ${nextReceipts.length} remaining`,
+                    updatedAt: new Date().toLocaleTimeString(),
+                    visible: true,
+                  });
+                }
+              }
+              if (clearStatements) {
+                const nextStatements = statements
+                  .map((st) => {
+                    const keptTxns = (st.txns || []).filter((t) => {
+                      const dt = new Date(t.date);
+                      if (Number.isNaN(dt.getTime())) return true;
+                      return dt.toISOString().slice(0, 7) !== month;
+                    });
+                    if (keptTxns.length === (st.txns || []).length) return st;
+                    if (keptTxns.length === 0) return null;
+                    return { ...st, txns: keptTxns };
+                  })
+                  .filter((st): st is BankStatementResult => st !== null);
+                skipNextStatementsSyncRef.current = true;
+                setStatements(nextStatements);
+                persistStatements(nextStatements).catch(() => {});
+              }
+              if (clearSales) {
+                const nextSales = vendingData.sales.filter(
+                  (s) => !String(s.dateIso || '').startsWith(month),
+                );
+                if (nextSales.length !== vendingData.sales.length) {
+                  skipNextVendingSyncRef.current = true;
+                  setVendingData((prev) => ({
+                    ...prev,
+                    sales: nextSales,
+                  }));
+                }
+              }
+              appendAuditLocal(res.auditEntry);
+              notify(`Cleared selected data for ${month}.`, 'ok');
+            }}
+            onNotify={notify}
+            backendMode={backendMode}
+            localDbPath={localDbPath}
+            onCreateLocalUser={backendMode === 'local' ? handleCreateLocalUser : undefined}
+            onResetLocalUserPassword={
+              backendMode === 'local' ? handleResetLocalUserPassword : undefined
+            }
+            onDownloadLocalBackup={
+              backendMode === 'local' && can('tab.backup')
+                ? handleDownloadLocalBackup
+                : undefined
+            }
+            onDownloadLocalSqlite={
+              backendMode === 'local' && can('tab.backup')
+                ? handleDownloadLocalSqlite
+                : undefined
+            }
+            onImportLocalTransfer={
+              backendMode === 'local' && can('tab.backup') && can('act.edit')
+                ? handleImportLocalTransfer
+                : undefined
+            }
+            onPushLocalToCloud={
+              backendMode === 'local' && can('tab.backup') && can('act.edit')
+                ? handlePushLocalToCloud
+                : undefined
+            }
+            onPullCloudToLocal={
+              backendMode === 'local' && can('tab.backup') && can('act.edit')
+                ? handlePullCloudToLocal
+                : undefined
+            }
+          />
+        )}
+        </main>
+      </div>
+
+      {showProfile && (
+        <ProfileModal
+          session={session}
+          backendMode={backendMode}
+          theme={config.theme}
+          accentTheme={config.accentTheme}
+          themeEnabled={config.themeEnabled}
+          onChangeTheme={setThemeMode}
+          onChangeAccentTheme={setAccentTheme}
+          onChangeLocalPassword={
+            backendMode === 'local' ? handleChangeLocalPassword : undefined
+          }
+          onClose={() => setShowProfile(false)}
+        />
+      )}
+
+      {receiptSync.visible && receiptSync.status !== 'idle' && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed bottom-4 left-4 ${
+            sidebarCollapsed ? 'lg:left-[92px]' : 'lg:left-[272px]'
+          } z-50 w-80 max-w-[calc(100vw-2rem)] oh-panel rounded-xl px-4 py-3 text-xs shadow-lg border ${
+            receiptSync.status === 'error'
+              ? 'border-[var(--bad)]'
+              : receiptSync.status === 'synced'
+                ? 'border-[var(--ok)]'
+                : 'border-[var(--accent)]'
+          }`}
+        >
+          <div className="flex items-start gap-2.5">
+            {receiptSync.status === 'pending' || receiptSync.status === 'syncing' ? (
+              <Loader2 className="w-4 h-4 text-[var(--accent)] animate-spin shrink-0 mt-0.5" />
+            ) : receiptSync.status === 'error' ? (
+              <AlertCircle className="w-4 h-4 text-[var(--bad)] shrink-0 mt-0.5" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 text-[var(--ok)] shrink-0 mt-0.5" />
+            )}
+            <div className="flex-1 min-w-0">
+              <div className="font-semibold flex items-center gap-1.5">
+                {backendMode === 'local' ? (
+                  <Database className="w-3.5 h-3.5 text-[var(--muted)]" />
+                ) : (
+                  <Cloud className="w-3.5 h-3.5 text-[var(--muted)]" />
+                )}
+                <span>
+                  {receiptSync.status === 'pending' || receiptSync.status === 'syncing'
+                    ? `Saving receipts to ${backendMode === 'local' ? 'local SQLite' : 'cloud'}`
+                    : receiptSync.status === 'error'
+                      ? `${backendMode === 'local' ? 'Local save' : 'Cloud sync'} failed`
+                      : `Saved to ${backendMode === 'local' ? 'local SQLite' : 'cloud'}`}
+                </span>
+              </div>
+              <div className="text-[var(--muted)] mt-0.5 break-words">
+                {receiptSync.detail}
+                {receiptSync.updatedAt && receiptSync.status === 'synced'
+                  ? ` Â· ${receiptSync.updatedAt}`
+                  : ''}
+              </div>
+            </div>
+            {receiptSync.status === 'error' ? (
+              <button
+                type="button"
+                onClick={() => runReceiptCloudSync(receipts)}
+                className="px-2 py-1 rounded oh-btn-primary text-[11px] cursor-pointer shrink-0"
+              >
+                Retry
+              </button>
+            ) : (
+              receiptSync.status === 'synced' && (
+                <button
+                  type="button"
+                  onClick={() => setReceiptSync((cur) => ({ ...cur, visible: false }))}
+                  aria-label="Dismiss sync status"
+                  className="text-[var(--muted)] hover:text-[var(--ink)] cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )
+            )}
+          </div>
+          {(receiptSync.status === 'pending' || receiptSync.status === 'syncing') && (
+            <div className="mt-2.5 w-full h-1.5 rounded-full bg-[var(--line)] overflow-hidden">
+              <div
+                className={`h-full rounded-full bg-[var(--accent)] transition-all duration-500 ${
+                  receiptSync.status === 'pending' ? 'w-1/3 animate-pulse' : 'w-4/5 animate-pulse'
+                }`}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {toast && (
+        <div
+          role="status"
+          className={`fixed bottom-4 right-4 z-50 oh-panel rounded-xl px-4 py-2.5 text-sm shadow-lg ${
+            toast.tone === 'bad'
+              ? 'border-[var(--bad)] text-[var(--bad)]'
+              : 'border-[var(--ok)] text-[var(--ok)]'
+          }`}
+        >
+          {toast.msg}
+        </div>
+      )}
+    </div>
+  );
+}
+
+===== FILE: src/index.css =====
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --bg: #eef2f1;
+  --panel: #ffffff;
+  --ink: #15252a;
+  --muted: #5b6d72;
+  --line: #d6dedc;
+  --accent: #0e6b5c;
+  --accent2: #0a4f44;
+  --accent-ink: #ffffff;
+  --ok: #1d7a46;
+  --okbg: #e4f3ea;
+  --bad: #b3261e;
+  --badbg: #fbe9e7;
+  --warn: #8a5a00;
+  --warnbg: #fff3d6;
+  --field: #f7faf9;
+  --shadow: 0 1px 2px rgba(20, 40, 40, 0.05), 0 4px 14px rgba(20, 40, 40, 0.05);
+  --shadow-lg: 0 12px 36px rgba(10, 35, 32, 0.14), 0 2px 8px rgba(10, 35, 32, 0.06);
+  color-scheme: light;
+}
+
+.dark,
+:root[data-theme="dark"] {
+  --bg: #0e1719;
+  --panel: #162124;
+  --ink: #e6eeec;
+  --muted: #93a6a9;
+  --line: #2a393d;
+  --accent: #3fb7a2;
+  --accent2: #1f6d61;
+  --accent-ink: #06211c;
+  --ok: #6fd49a;
+  --okbg: #173325;
+  --bad: #ff8a80;
+  --badbg: #3a1a18;
+  --warn: #f2c35b;
+  --warnbg: #33290f;
+  --field: #1b2a2e;
+  --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  --shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.55);
+  color-scheme: dark;
+}
+
+/* CSS Accent Theme Presets */
+:root[data-accent="blue"] {
+  --accent: #1d4ed8;
+  --accent2: #1e3a8a;
+  --accent-ink: #ffffff;
+}
+.dark[data-accent="blue"],
+:root[data-theme="dark"][data-accent="blue"] {
+  --accent: #60a5fa;
+  --accent2: #1d4ed8;
+  --accent-ink: #071936;
+}
+
+:root[data-accent="indigo"] {
+  --accent: #4338ca;
+  --accent2: #312e81;
+  --accent-ink: #ffffff;
+}
+.dark[data-accent="indigo"],
+:root[data-theme="dark"][data-accent="indigo"] {
+  --accent: #818cf8;
+  --accent2: #4338ca;
+  --accent-ink: #0f0d36;
+}
+
+:root[data-accent="amber"] {
+  --accent: #b45309;
+  --accent2: #78350f;
+  --accent-ink: #ffffff;
+}
+.dark[data-accent="amber"],
+:root[data-theme="dark"][data-accent="amber"] {
+  --accent: #fbbf24;
+  --accent2: #b45309;
+  --accent-ink: #291303;
+}
+
+:root[data-accent="slate"] {
+  --accent: #334155;
+  --accent2: #1e293b;
+  --accent-ink: #ffffff;
+}
+.dark[data-accent="slate"],
+:root[data-theme="dark"][data-accent="slate"] {
+  --accent: #94a3b8;
+  --accent2: #334155;
+  --accent-ink: #0f172a;
+}
+
+/* Komas Putra Branding Theme (Royal Blue Â· Kelly Green Â· Gradient Gold) */
+:root[data-accent="komas"] {
+  --bg: #edf2f7;
+  --panel: #ffffff;
+  --ink: #0f1e33;
+  --muted: #52647d;
+  --line: #d3dde9;
+  --field: #f5f8fc;
+  --accent: #0057a8;
+  --accent2: #003b75;
+  --accent-ink: #ffffff;
+  --ok: #00993a;
+  --okbg: #e6f7ec;
+  --warn: #a66a00;
+  --warnbg: #fef3c7;
+  --bad: #dc2626;
+  --badbg: #fee2e2;
+  --gold: #c68a0c;
+  --gold-grad: linear-gradient(135deg, #9a6700 0%, #f0c24b 50%, #c68a0c 100%);
+  --komas-stripe: linear-gradient(90deg, #00a83f 0%, #f0c24b 52%, #b87e00 100%);
+}
+.dark[data-accent="komas"],
+:root[data-theme="dark"][data-accent="komas"] {
+  --bg: #0b131f;
+  --panel: #131f30;
+  --ink: #e8eef7;
+  --muted: #93a6be;
+  --line: #25364d;
+  --field: #17253a;
+  --accent: #4b9eff;
+  --accent2: #004b93;
+  --accent-ink: #06182c;
+  --ok: #2ad466;
+  --okbg: #0e331c;
+  --warn: #f5c84c;
+  --warnbg: #3b2a08;
+  --bad: #f87171;
+  --badbg: #3a1618;
+  --gold: #f5c84c;
+  --gold-grad: linear-gradient(135deg, #c68b0e 0%, #ffe082 50%, #d49b1a 100%);
+  --komas-stripe: linear-gradient(90deg, #1ec95c 0%, #f5c84c 52%, #d49b1a 100%);
+}
+:root[data-accent="komas"] header.oh-header-grad,
+:root[data-accent="komas"] .oh-header-hero {
+  background:
+    var(--komas-stripe) bottom / 100% 3px no-repeat,
+    linear-gradient(135deg, #00356b 0%, #0057a8 72%, #0066be 100%);
+}
+:root[data-accent="komas"] span.oh-header-grad,
+:root[data-accent="komas"] div.oh-header-grad:not(.oh-header-hero) {
+  background: linear-gradient(135deg, #003b75 0%, #0057a8 65%, #c68a0c 135%);
+}
+:root[data-accent="komas"] thead.bg-\[var\(--accent2\)\] th,
+:root[data-accent="komas"] tr.bg-\[var\(--accent2\)\] th {
+  box-shadow: inset 0 -2px 0 #eab93b;
+}
+:root[data-accent="komas"] .oh-btn-primary {
+  background-image: linear-gradient(135deg, var(--accent2) 0%, var(--accent) 78%, #0070c9 100%);
+  border-color: var(--accent);
+  box-shadow: inset 0 -2px 0 color-mix(in srgb, var(--gold) 75%, transparent);
+}
+.dark[data-accent="komas"] .oh-btn-primary,
+:root[data-theme="dark"][data-accent="komas"] .oh-btn-primary {
+  background-image: linear-gradient(135deg, #4b9eff 0%, #74b7ff 68%, #f5c84c 145%);
+  border-color: #4b9eff;
+  color: #06182c;
+  box-shadow: inset 0 -2px 0 rgba(198, 139, 14, 0.75);
+}
+
+.oh-swatch-emerald {
+  background: linear-gradient(135deg, #0a4f44 0%, #0e6b5c 60%, #3fb7a2 100%);
+}
+.oh-swatch-komas {
+  background: linear-gradient(135deg, #003b75 0%, #0057a8 42%, #00a83f 72%, #f0c24b 100%);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+}
+
+body {
+  background-color: var(--bg);
+  color: var(--ink);
+  font-family: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
+  font-size: 15px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+.font-display {
+  font-family: "Plus Jakarta Sans", "IBM Plex Sans", system-ui, sans-serif;
+}
+
+.font-mono-num {
+  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom semantic utility helpers */
+.oh-panel {
+  background-color: var(--panel);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+
+.oh-field {
+  background-color: var(--field);
+  color: var(--ink);
+  border: 1px solid var(--line);
+}
+
+.oh-field:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 25%, transparent);
+}
+
+.oh-header-grad {
+  background: linear-gradient(135deg, var(--accent2), var(--accent));
+  color: #ffffff;
+}
+
+.oh-btn-primary {
+  background-color: var(--accent);
+  border: 1px solid var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+  transition: filter 0.15s ease, opacity 0.15s ease;
+}
+
+.oh-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.oh-btn-primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.oh-btn-alt {
+  background-color: transparent;
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  font-weight: 500;
+  transition: background-color 0.15s ease;
+}
+
+.oh-btn-alt:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.oh-btn-danger {
+  background-color: transparent;
+  border: 1px solid var(--bad);
+  color: var(--bad);
+  font-weight: 500;
+  transition: background-color 0.15s ease;
+}
+
+.oh-btn-danger:hover:not(:disabled) {
+  background-color: var(--badbg);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Temporary layout mode during 1:1 Full-Page Screen PDF capture */
+.pdf-capture-active [data-pdf-exclude="true"] {
+  display: none !important;
+}
+
+.pdf-capture-active .pdf-unscroll {
+  max-height: none !important;
+  overflow: visible !important;
+}
+
+
+===== FILE: src/main.tsx =====
+import { createRoot } from 'react-dom/client';
+import App from './App.tsx';
+import { ErrorBoundary } from './components/ErrorBoundary.tsx';
+import './index.css';
+
+createRoot(document.getElementById('root')!).render(
+  <ErrorBoundary>
+    <App />
+  </ErrorBoundary>,
+);
+
+===== FILE: DRAFT_firestore.rules =====
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1 / Global Safety Net: Default deny all unmatched paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===== Global Primitives & Identity Helpers =====
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isBootstrapAdmin() {
+      return isEmailVerified() && request.auth.token.email == 'komasputramedia@gmail.com';
+    }
+
+    function hasUserDoc() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveUser() {
+      return isEmailVerified() && (isBootstrapAdmin() || (hasUserDoc() && userDoc().active == true));
+    }
+
+    function userRole() {
+      return hasUserDoc() ? userDoc().role : (isBootstrapAdmin() ? 'superadmin' : 'guest');
+    }
+
+    function isSuperAdmin() {
+      return isActiveUser() && (isBootstrapAdmin() || userRole() == 'superadmin');
+    }
+
+    function isAdmin() {
+      return isActiveUser() && (isBootstrapAdmin() || userRole() in ['superadmin', 'admin']);
+    }
+
+    function hasRbacDoc() {
+      return exists(/databases/$(database)/documents/settings/rbac);
+    }
+
+    function rbacMatrix() {
+      return get(/databases/$(database)/documents/settings/rbac).data.matrix;
+    }
+
+    function hasPerm(perm, defaultRoles) {
+      return isSuperAdmin() || (
+        hasRbacDoc()
+        && rbacMatrix() is map
+        && userRole() in rbacMatrix()
+        && rbacMatrix()[userRole()] is map
+        && perm in rbacMatrix()[userRole()]
+          ? rbacMatrix()[userRole()][perm] == true
+          : userRole() in defaultRoles
+      );
+    }
+
+    function canEditWorkspace() {
+      return isActiveUser() && hasPerm('act.edit', ['superadmin', 'admin', 'manager', 'staff']);
+    }
+
+    function canDeleteWorkspace() {
+      return isActiveUser() && hasPerm('act.delete', ['superadmin', 'admin', 'manager']);
+    }
+
+    function canManageProducts() {
+      return isActiveUser() && hasPerm('act.manageProducts', ['superadmin', 'admin', 'manager']);
+    }
+
+    function canManageUsers() {
+      return isActiveUser() && hasPerm('act.manageUsers', ['superadmin', 'admin']);
+    }
+
+    function canManageRbac() {
+      return isActiveUser() && hasPerm('act.manageRbac', ['superadmin']);
+    }
+
+    function canManageConfig() {
+      return isActiveUser() && hasPerm('act.manageConfig', ['superadmin', 'admin']);
+    }
+
+    function canViewAudit() {
+      return isActiveUser() && hasPerm('act.viewAudit', ['superadmin', 'admin', 'manager', 'viewer']);
+    }
+
+    function canClearAudit() {
+      return isActiveUser() && hasPerm('act.clearAudit', ['superadmin']);
+    }
+
+    function canResetWorkspace() {
+      return isActiveUser() && hasPerm('act.resetWorkspace', ['superadmin']);
+    }
+
+    function canViewReceipts() {
+      return isActiveUser() && (
+        hasPerm('tab.receipts', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.vending', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.stock', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.match', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.reports', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest'])
+      );
+    }
+
+    function canViewStatements() {
+      return isActiveUser() && (
+        hasPerm('tab.statements', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.match', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.reports', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest'])
+      );
+    }
+
+    function canViewVending() {
+      return isActiveUser() && (
+        hasPerm('tab.vending', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.stock', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.reports', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest'])
+      );
+    }
+
+    function canViewCatalog() {
+      return isActiveUser() && (
+        hasPerm('tab.products', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.receipts', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.vending', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.stock', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.reports', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest'])
+      );
+    }
+
+    function canViewArchives() {
+      return isActiveUser() && (
+        hasPerm('tab.reports', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.receipts', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.statements', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.vending', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.stock', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.products', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest'])
+      );
+    }
+
+    // ===== Validation Blueprints =====
+    function isValidRole(r) {
+      return r in ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest'];
+    }
+
+    function isValidUserCreate(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'name', 'role', 'active', 'lastLogin', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'name', 'role', 'active', 'lastLogin', 'createdAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.email is string
+        && data.email.size() <= 200
+        && (request.auth.token.email == null || data.email == request.auth.token.email)
+        && data.name is string
+        && data.name.size() <= 160
+        && isValidRole(data.role)
+        && (isBootstrapAdmin() ? (data.role == 'superadmin') : (data.role == 'guest'))
+        && data.active == true
+        && data.lastLogin is timestamp
+        && data.createdAt is timestamp;
+    }
+
+    function isValidUserData(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'name', 'role', 'active', 'lastLogin', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'name', 'role', 'active', 'lastLogin', 'createdAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.email is string
+        && data.email.size() <= 200
+        && data.name is string
+        && data.name.size() <= 160
+        && isValidRole(data.role)
+        && data.active is bool
+        && data.lastLogin is timestamp
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['userUid', 'userEmail', 'role', 'category', 'action', 'status', 'detail', 'createdAt'])
+        && data.keys().hasOnly(['userUid', 'userEmail', 'role', 'category', 'action', 'status', 'detail', 'createdAt'])
+        && isValidId(data.userUid)
+        && data.userEmail is string && data.userEmail.size() <= 200
+        && data.role is string && data.role.size() <= 60
+        && data.category in ['AUTH', 'RBAC', 'CONFIG', 'DATA', 'EXPORT', 'SECURITY']
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 160
+        && data.status in ['SUCCESS', 'DENIED', 'WARNING']
+        && data.detail is string && data.detail.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    function isValidReceipt(data) {
+      return data.keys().hasAll(['clientId', 'sig', 'name', 'status', 'error', 'header', 'items', 'thumb', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['clientId', 'sig', 'name', 'status', 'error', 'header', 'items', 'thumb', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.clientId is int
+        && data.sig is string && data.sig.size() <= 200
+        && data.name is string && data.name.size() <= 200
+        && data.status in ['queued', 'reading', 'done', 'error']
+        && data.error is string && data.error.size() <= 400
+        && data.header is map
+        && data.items is list && data.items.size() <= 500 && (data.items.size() == 0 || data.items[0] is map)
+        && data.thumb is string && data.thumb.size() <= 350000
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStatement(data) {
+      return data.keys().hasAll(['sig', 'bank', 'name', 'createdSource', 'meta', 'txns', 'validation', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['sig', 'bank', 'name', 'createdIso', 'createdSource', 'meta', 'txns', 'validation', 'carry', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.sig is string && data.sig.size() >= 1 && data.sig.size() <= 200
+        && data.bank is string && data.bank.size() <= 80
+        && data.name is string && data.name.size() <= 200
+        && (!('createdIso' in data) || data.createdIso == null || (data.createdIso is string && data.createdIso.size() <= 64))
+        && data.createdSource is string && data.createdSource.size() <= 120
+        && data.meta is map
+        && data.txns is list && data.txns.size() <= 5000 && (data.txns.size() == 0 || data.txns[0] is map)
+        && data.validation is map
+        && (!('carry' in data) || data.carry == null || data.carry is map)
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVending(data) {
+      return data.keys().hasAll(['sales', 'filePurchases', 'mappings', 'stockEdits', 'updatedByUid', 'updatedAt'])
+        && data.keys().hasOnly(['sales', 'filePurchases', 'mappings', 'stockEdits', 'updatedByUid', 'updatedAt'])
+        && data.sales is list && data.sales.size() <= 10000 && (data.sales.size() == 0 || data.sales[0] is map)
+        && data.filePurchases is list && data.filePurchases.size() <= 5000 && (data.filePurchases.size() == 0 || data.filePurchases[0] is map)
+        && data.mappings is map
+        && data.stockEdits is map
+        && isValidId(data.updatedByUid)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll(['id', 'name', 'sizeLabel', 'brand', 'categoryGroup', 'subCategory', 'barcode', 'supplierAliases', 'vendingAliases', 'active', 'notes', 'updatedByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'sizeLabel', 'brand', 'categoryGroup', 'subCategory', 'defaultPack', 'barcode', 'supplierAliases', 'vendingAliases', 'active', 'notes', 'updatedByUid', 'createdAt', 'updatedAt'])
+        && data.id is int && data.id >= 1
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.sizeLabel is string && data.sizeLabel.size() <= 60
+        && data.brand is string && data.brand.size() <= 80
+        && data.categoryGroup in ['Drink', 'Food & Snacks', 'Other']
+        && data.subCategory is string && data.subCategory.size() <= 80
+        && (!('defaultPack' in data) || data.defaultPack == null || (data.defaultPack is int && data.defaultPack >= 1 && data.defaultPack <= 1000))
+        && data.barcode is string && data.barcode.size() <= 80
+        && data.supplierAliases is list && data.supplierAliases.size() <= 100 && (data.supplierAliases.size() == 0 || data.supplierAliases[0] is string)
+        && data.vendingAliases is list && data.vendingAliases.size() <= 100 && (data.vendingAliases.size() == 0 || data.vendingAliases[0] is string)
+        && data.active is bool
+        && data.notes is string && data.notes.size() <= 400
+        && isValidId(data.updatedByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidArchive(data) {
+      return data.keys().hasAll(['id', 'label', 'periodStart', 'periodEnd', 'receiptsCount', 'statementsCount', 'salesCount', 'receipts', 'statements', 'vending', 'archivedByUid', 'archivedByEmail', 'archivedAt'])
+        && data.keys().hasOnly(['id', 'label', 'periodStart', 'periodEnd', 'receiptsCount', 'statementsCount', 'salesCount', 'receipts', 'statements', 'vending', 'archivedByUid', 'archivedByEmail', 'archivedAt'])
+        && data.id is int && data.id >= 1
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 120
+        && data.periodStart is string && data.periodStart.size() <= 20
+        && data.periodEnd is string && data.periodEnd.size() <= 20
+        && data.receiptsCount is int && data.receiptsCount >= 0
+        && data.statementsCount is int && data.statementsCount >= 0
+        && data.salesCount is int && data.salesCount >= 0
+        && data.receipts is list && data.receipts.size() <= 1000 && (data.receipts.size() == 0 || data.receipts[0] is map)
+        && data.statements is list && data.statements.size() <= 500 && (data.statements.size() == 0 || data.statements[0] is map)
+        && data.vending is map
+        && isValidId(data.archivedByUid)
+        && data.archivedByEmail is string && data.archivedByEmail.size() <= 200
+        && data.archivedAt is timestamp;
+    }
+
+    function isValidSettingBase(data) {
+      return data.keys().hasAll(['updatedBy', 'updatedAt'])
+        && data.updatedBy is string && data.updatedBy.size() <= 200
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSetting(settingId, data) {
+      return isValidSettingBase(data) && (
+        (
+          settingId == 'public'
+          && data.keys().hasOnly(['appName', 'theme', 'themeEnabled', 'accentTheme', 'envLabel', 'logoSrc', 'updatedBy', 'updatedAt'])
+          && (!('appName' in data) || (data.appName is string && data.appName.size() <= 80))
+          && (!('theme' in data) || data.theme in ['light', 'dark', 'system'])
+          && (!('themeEnabled' in data) || data.themeEnabled is bool)
+          && (!('accentTheme' in data) || data.accentTheme in ['teal', 'komas', 'blue', 'indigo', 'amber', 'slate'])
+          && (!('envLabel' in data) || (data.envLabel is string && data.envLabel.size() <= 80))
+          && (!('logoSrc' in data) || (data.logoSrc is string && data.logoSrc.size() <= 250000))
+        ) || (
+          settingId == 'config'
+          && data.keys().hasOnly(['appName', 'theme', 'themeEnabled', 'accentTheme', 'defaultTab', 'envLabel', 'currency', 'timeoutMins', 'maxFail', 'lockMins', 'minPwLen', 'auditCap', 'logExports', 'logDenied', 'updatedBy', 'updatedAt'])
+          && data.appName is string && data.appName.size() <= 80
+          && data.theme in ['light', 'dark', 'system']
+          && data.themeEnabled is bool
+          && data.accentTheme in ['teal', 'komas', 'blue', 'indigo', 'amber', 'slate']
+          && data.defaultTab is string && data.defaultTab.size() <= 32
+          && data.envLabel is string && data.envLabel.size() <= 80
+          && data.currency is string && data.currency.size() <= 12
+          && data.timeoutMins is int
+          && data.auditCap is int
+          && data.logExports is bool
+          && data.logDenied is bool
+        ) || (
+          settingId in ['rbac', 'raci']
+          && data.keys().hasOnly(['matrix', 'updatedBy', 'updatedAt'])
+          && data.matrix is map
+        ) || (
+          settingId == 'report_prefs'
+          && data.keys().hasOnly(['productOverrides', 'keywordRules', 'monthlyExpenses', 'capexItems', 'updatedBy', 'updatedAt'])
+          && data.productOverrides is map
+          && data.keywordRules is list && data.keywordRules.size() <= 500
+          && data.monthlyExpenses is map
+          && (!('capexItems' in data) || (data.capexItems is list && data.capexItems.size() <= 500 && (data.capexItems.size() == 0 || data.capexItems[0] is map)))
+        ) || (
+          settingId == 'legacy_dismissed'
+          && data.keys().hasOnly(['keys', 'updatedBy', 'updatedAt'])
+          && data.keys is list && data.keys.size() <= 2000 && (data.keys.size() == 0 || data.keys[0] is string)
+        ) || (
+          settingId == 'counters'
+          && data.keys().hasOnly(['nextProductId', 'nextArchiveId', 'updatedBy', 'updatedAt'])
+          && (!('nextProductId' in data) || data.nextProductId is int)
+          && (!('nextArchiveId' in data) || data.nextArchiveId is int)
+        ) || (
+          settingId == 'remarks'
+          && data.keys().hasOnly(['items', 'updatedBy', 'updatedAt'])
+          && data.items is list && data.items.size() <= 500 && (data.items.size() == 0 || data.items[0] is map)
+        )
+      );
+    }
+
+    function canWriteSetting(settingId) {
+      return (settingId in ['config', 'public'] && canManageConfig())
+        || (settingId in ['rbac', 'raci'] && canManageRbac())
+        || (settingId == 'report_prefs' && canEditWorkspace())
+        || (settingId == 'remarks' && canEditWorkspace())
+        || (settingId == 'legacy_dismissed' && canManageProducts())
+        || (settingId == 'counters' && (canEditWorkspace() || canManageProducts()));
+    }
+
+    // ===== Collection Rules =====
+
+    // Connection test doc
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // Users (PII isolated: self or Admin only)
+    match /users/{userId} {
+      allow get: if isEmailVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isEmailVerified()
+        && isValidId(userId)
+        && isValidUserCreate(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().lastLogin == request.time;
+      allow update: if isEmailVerified()
+        && isValidId(userId)
+        && isValidUserData(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && (
+          // Self login ping (cannot change role or active)
+          (
+            isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['lastLogin', 'name', 'email'])
+            && incoming().lastLogin == request.time
+            && (request.auth.token.email == null || incoming().email == request.auth.token.email)
+          )
+          // Admin role/status management (cannot edit self or escalate/demote superadmin unless superadmin)
+          || (
+            canManageUsers()
+            && !isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'active', 'name'])
+            && (existing().role != 'superadmin' || isSuperAdmin())
+            && (incoming().role != 'superadmin' || isSuperAdmin())
+          )
+        );
+      allow delete: if canManageUsers()
+        && isValidId(userId)
+        && !isOwner(userId)
+        && (existing().role != 'superadmin' || isSuperAdmin());
+    }
+
+    // Workspace Settings
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && isActiveUser();
+      allow list: if false;
+      allow create: if isValidId(settingId)
+        && isValidSetting(settingId, incoming())
+        && incoming().updatedAt == request.time
+        && canWriteSetting(settingId);
+      allow update: if isValidId(settingId)
+        && isValidSetting(settingId, incoming())
+        && incoming().updatedAt == request.time
+        && canWriteSetting(settingId);
+      allow delete: if false;
+    }
+
+    // Immutable Audit Logs
+    match /audit_logs/{logId} {
+      allow get: if isValidId(logId) && canViewAudit();
+      allow list: if canViewAudit();
+      allow create: if isActiveUser()
+        && isValidId(logId)
+        && isValidAuditLog(incoming())
+        && incoming().userUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if canClearAudit() && isValidId(logId);
+    }
+
+    // Supplier Receipts
+    match /receipts/{receiptId} {
+      allow get: if isValidId(receiptId) && canViewReceipts();
+      allow list: if canViewReceipts();
+      allow create: if canEditWorkspace()
+        && isValidId(receiptId)
+        && isValidReceipt(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if canEditWorkspace()
+        && isValidId(receiptId)
+        && isValidReceipt(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['clientId', 'sig', 'name', 'status', 'error', 'header', 'items', 'thumb', 'updatedAt']);
+      allow delete: if (canDeleteWorkspace() || canResetWorkspace()) && isValidId(receiptId);
+    }
+
+    // Bank Statements
+    match /statements/{statementId} {
+      allow get: if isValidId(statementId) && canViewStatements();
+      allow list: if canViewStatements();
+      allow create: if canEditWorkspace()
+        && isValidId(statementId)
+        && isValidStatement(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if canEditWorkspace()
+        && isValidId(statementId)
+        && isValidStatement(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['sig', 'bank', 'name', 'createdIso', 'createdSource', 'meta', 'txns', 'validation', 'carry', 'updatedAt']);
+      allow delete: if (canDeleteWorkspace() || canResetWorkspace()) && isValidId(statementId);
+    }
+
+    // Vending Workspace
+    match /vending/{workspaceId} {
+      allow get: if isValidId(workspaceId) && canViewVending();
+      allow list: if false;
+      allow create: if canEditWorkspace()
+        && isValidId(workspaceId)
+        && isValidVending(incoming())
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow update: if canEditWorkspace()
+        && isValidId(workspaceId)
+        && isValidVending(incoming())
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['sales', 'filePurchases', 'mappings', 'stockEdits', 'updatedByUid', 'updatedAt']);
+      allow delete: if canResetWorkspace() && isValidId(workspaceId);
+    }
+
+    // Master Product Catalog
+    match /products/{productId} {
+      allow get: if isValidId(productId) && canViewCatalog();
+      allow list: if canViewCatalog();
+      allow create: if canManageProducts()
+        && isValidId(productId)
+        && isValidProduct(incoming())
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if canManageProducts()
+        && isValidId(productId)
+        && isValidProduct(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['id', 'name', 'sizeLabel', 'brand', 'categoryGroup', 'subCategory', 'defaultPack', 'barcode', 'supplierAliases', 'vendingAliases', 'active', 'notes', 'updatedByUid', 'updatedAt']);
+      allow delete: if canManageProducts() && isValidId(productId);
+    }
+
+    // Workspace Archives (Immutable Snapshots)
+    match /archives/{archiveId} {
+      allow get: if isValidId(archiveId) && canViewArchives();
+      allow list: if canViewArchives();
+      allow create: if canEditWorkspace()
+        && isValidId(archiveId)
+        && isValidArchive(incoming())
+        && incoming().archivedByUid == request.auth.uid
+        && incoming().archivedAt == request.time;
+      allow update: if false;
+      allow delete: if (canDeleteWorkspace() || canResetWorkspace()) && isValidId(archiveId);
+    }
+  }
+}
+
+===== FILE: firebase-applet-config.json =====
+{
+  "projectId": "gen-lang-client-0195341860",
+  "appId": "1:679684776106:web:4f06e76031d575158530d3",
+  "apiKey": "AIzaSyCdJKqktUyRDQ1EgCsCFf-qtqAxE7u5pQg",
+  "authDomain": "gen-lang-client-0195341860.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-standalovevendin-faeba3e4-b208-4868-b3c4-db526e6e919e",
+  "storageBucket": "gen-lang-client-0195341860.firebasestorage.app",
+  "messagingSenderId": "679684776106",
+  "measurementId": "",
+  "oAuthClientId": "679684776106-se6mufvi64bfo5il4e6d580ph032vfb8.apps.googleusercontent.com",
+  "recaptchaSiteKey": ""
+}

@@ -1,0 +1,2067 @@
+﻿
+===== FILE: firebase-blueprint.json =====
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Workspace user account with Firebase Auth UID, role, and active status.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified Google account email address.",
+          "maxLength": 200
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the workspace user.",
+          "maxLength": 160
+        },
+        "role": {
+          "type": "string",
+          "description": "Assigned RBAC role.",
+          "enum": ["superadmin", "admin", "manager", "staff", "viewer", "guest"]
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the account is enabled."
+        },
+        "lastLogin": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last sign-in."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the account was created."
+        }
+      },
+      "required": ["uid", "email", "name", "role", "active", "lastLogin", "createdAt"]
+    },
+    "WorkspaceSetting": {
+      "title": "WorkspaceSetting",
+      "description": "Named workspace configuration, RBAC/RACI matrix, appearance, report preference (category rules, monthly OPEX, CAPEX items), or remarks document.",
+      "type": "object",
+      "properties": {
+        "updatedBy": {
+          "type": "string",
+          "description": "Email of the user who last updated this setting.",
+          "maxLength": 200
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last update."
+        }
+      },
+      "required": ["updatedBy", "updatedAt"]
+    },
+    "AuditLogEntry": {
+      "title": "AuditLogEntry",
+      "description": "Immutable workspace security and operational audit event.",
+      "type": "object",
+      "properties": {
+        "userUid": {
+          "type": "string",
+          "description": "UID of the actor.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userEmail": {
+          "type": "string",
+          "description": "Email of the actor.",
+          "maxLength": 200
+        },
+        "role": {
+          "type": "string",
+          "description": "Display label of the actor role.",
+          "maxLength": 60
+        },
+        "category": {
+          "type": "string",
+          "description": "Audit category.",
+          "enum": ["AUTH", "RBAC", "CONFIG", "DATA", "EXPORT", "SECURITY"]
+        },
+        "action": {
+          "type": "string",
+          "description": "Short action title.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "status": {
+          "type": "string",
+          "description": "Outcome status.",
+          "enum": ["SUCCESS", "DENIED", "WARNING"]
+        },
+        "detail": {
+          "type": "string",
+          "description": "Detailed description of the event.",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the audit event."
+        }
+      },
+      "required": ["userUid", "userEmail", "role", "category", "action", "status", "detail", "createdAt"]
+    },
+    "ReceiptRecord": {
+      "title": "ReceiptRecord",
+      "description": "Supplier receipt or invoice record with parsed header and line items.",
+      "type": "object",
+      "properties": {
+        "clientId": {
+          "type": "integer",
+          "description": "Client receipt identifier."
+        },
+        "sig": {
+          "type": "string",
+          "description": "Deduplication signature.",
+          "maxLength": 200
+        },
+        "name": {
+          "type": "string",
+          "description": "Source file or receipt label.",
+          "maxLength": 200
+        },
+        "status": {
+          "type": "string",
+          "description": "Extraction status.",
+          "enum": ["queued", "reading", "done", "error"]
+        },
+        "error": {
+          "type": "string",
+          "description": "Error message if extraction failed.",
+          "maxLength": 400
+        },
+        "header": {
+          "type": "object",
+          "description": "Structured receipt header fields."
+        },
+        "items": {
+          "type": "array",
+          "description": "Parsed receipt line items."
+        },
+        "thumb": {
+          "type": "string",
+          "description": "Compact preview thumbnail data URL.",
+          "maxLength": 350000
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "Creator Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": ["clientId", "sig", "name", "status", "error", "header", "items", "thumb", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "BankStatement": {
+      "title": "BankStatement",
+      "description": "Parsed bank statement with metadata, transactions, and validation summary.",
+      "type": "object",
+      "properties": {
+        "sig": {
+          "type": "string",
+          "description": "Statement signature.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "bank": {
+          "type": "string",
+          "description": "Bank identifier.",
+          "maxLength": 80
+        },
+        "name": {
+          "type": "string",
+          "description": "Statement file name.",
+          "maxLength": 200
+        },
+        "createdIso": {
+          "type": "string",
+          "description": "ISO date of statement generation.",
+          "maxLength": 64
+        },
+        "createdSource": {
+          "type": "string",
+          "description": "Parser source label.",
+          "maxLength": 120
+        },
+        "meta": {
+          "type": "object",
+          "description": "Statement account and period metadata."
+        },
+        "txns": {
+          "type": "array",
+          "description": "Parsed bank transaction rows."
+        },
+        "validation": {
+          "type": "object",
+          "description": "Running balance validation report."
+        },
+        "carry": {
+          "type": "object",
+          "description": "Optional carry-forward summary."
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "Creator Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": ["sig", "bank", "name", "createdSource", "meta", "txns", "validation", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "VendingWorkspace": {
+      "title": "VendingWorkspace",
+      "description": "Active vending machine sales, purchase files, SKU mappings, and stock adjustments.",
+      "type": "object",
+      "properties": {
+        "sales": {
+          "type": "array",
+          "description": "Vending machine sale rows."
+        },
+        "filePurchases": {
+          "type": "array",
+          "description": "Uploaded purchase spreadsheet rows."
+        },
+        "mappings": {
+          "type": "object",
+          "description": "Product name to catalog SKU mappings."
+        },
+        "stockEdits": {
+          "type": "object",
+          "description": "Opening stock and physical count adjustments."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Updater Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": ["sales", "filePurchases", "mappings", "stockEdits", "updatedByUid", "updatedAt"]
+    },
+    "CatalogProduct": {
+      "title": "CatalogProduct",
+      "description": "Master product catalog SKU with category, pack size, and aliases.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "description": "Numeric catalog SKU ID."
+        },
+        "name": {
+          "type": "string",
+          "description": "Canonical product name.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "sizeLabel": {
+          "type": "string",
+          "description": "Pack volume or weight label.",
+          "maxLength": 60
+        },
+        "brand": {
+          "type": "string",
+          "description": "Product brand.",
+          "maxLength": 80
+        },
+        "categoryGroup": {
+          "type": "string",
+          "description": "Top-level product category group.",
+          "enum": ["Drink", "Food & Snacks", "Other"]
+        },
+        "subCategory": {
+          "type": "string",
+          "description": "Detailed product sub-category.",
+          "maxLength": 80
+        },
+        "defaultPack": {
+          "type": "integer",
+          "description": "Default units per carton/pack."
+        },
+        "barcode": {
+          "type": "string",
+          "description": "Barcode or SKU code.",
+          "maxLength": 80
+        },
+        "supplierAliases": {
+          "type": "array",
+          "description": "Known supplier receipt descriptions."
+        },
+        "vendingAliases": {
+          "type": "array",
+          "description": "Known vending telemetry product names."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the product is active."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional notes.",
+          "maxLength": 400
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Updater Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": ["id", "name", "sizeLabel", "brand", "categoryGroup", "subCategory", "barcode", "supplierAliases", "vendingAliases", "active", "notes", "updatedByUid", "createdAt", "updatedAt"]
+    },
+    "WorkspaceArchive": {
+      "title": "WorkspaceArchive",
+      "description": "Immutable archived batch snapshot of receipts, bank statements, and vending workspace.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "description": "Numeric archive batch ID."
+        },
+        "label": {
+          "type": "string",
+          "description": "Archive batch label.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "periodStart": {
+          "type": "string",
+          "description": "Earliest YYYY-MM-DD date in batch.",
+          "maxLength": 20
+        },
+        "periodEnd": {
+          "type": "string",
+          "description": "Latest YYYY-MM-DD date in batch.",
+          "maxLength": 20
+        },
+        "receiptsCount": {
+          "type": "integer",
+          "description": "Number of archived receipts."
+        },
+        "statementsCount": {
+          "type": "integer",
+          "description": "Number of archived bank statements."
+        },
+        "salesCount": {
+          "type": "integer",
+          "description": "Number of archived vending sales."
+        },
+        "receipts": {
+          "type": "array",
+          "description": "Archived receipt records."
+        },
+        "statements": {
+          "type": "array",
+          "description": "Archived bank statements."
+        },
+        "vending": {
+          "type": "object",
+          "description": "Archived vending workspace state."
+        },
+        "archivedByUid": {
+          "type": "string",
+          "description": "Actor Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "archivedByEmail": {
+          "type": "string",
+          "description": "Actor email.",
+          "maxLength": 200
+        },
+        "archivedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when archived."
+        }
+      },
+      "required": ["id", "label", "periodStart", "periodEnd", "receiptsCount", "statementsCount", "salesCount", "receipts", "statements", "vending", "archivedByUid", "archivedByEmail", "archivedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profiles keyed by Firebase Auth UID."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/WorkspaceSetting" },
+      "description": "Workspace configuration, RBAC/RACI matrices, branding, report preferences, workspace remarks, and counters."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLogEntry" },
+      "description": "Immutable workspace audit log entries."
+    },
+    "/receipts/{receiptId}": {
+      "schema": { "$ref": "#/entities/ReceiptRecord" },
+      "description": "Active supplier receipt records."
+    },
+    "/statements/{statementId}": {
+      "schema": { "$ref": "#/entities/BankStatement" },
+      "description": "Active parsed bank statements."
+    },
+    "/vending/{workspaceId}": {
+      "schema": { "$ref": "#/entities/VendingWorkspace" },
+      "description": "Active vending sales, SKU mappings, and stock adjustments."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/CatalogProduct" },
+      "description": "Master product catalog SKUs."
+    },
+    "/archives/{archiveId}": {
+      "schema": { "$ref": "#/entities/WorkspaceArchive" },
+      "description": "Immutable archived period batches."
+    }
+  }
+}
+
+===== FILE: firestore.rules =====
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1 / Global Safety Net: Default deny all unmatched paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===== Global Primitives & Identity Helpers =====
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isBootstrapAdmin() {
+      return isEmailVerified() && request.auth.token.email == 'komasputramedia@gmail.com';
+    }
+
+    function hasUserDoc() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveUser() {
+      return isEmailVerified() && (isBootstrapAdmin() || (hasUserDoc() && userDoc().active == true));
+    }
+
+    function userRole() {
+      return hasUserDoc() ? userDoc().role : (isBootstrapAdmin() ? 'superadmin' : 'guest');
+    }
+
+    function isSuperAdmin() {
+      return isActiveUser() && (isBootstrapAdmin() || userRole() == 'superadmin');
+    }
+
+    function isAdmin() {
+      return isActiveUser() && (isBootstrapAdmin() || userRole() in ['superadmin', 'admin']);
+    }
+
+    function hasRbacDoc() {
+      return exists(/databases/$(database)/documents/settings/rbac);
+    }
+
+    function rbacMatrix() {
+      return get(/databases/$(database)/documents/settings/rbac).data.matrix;
+    }
+
+    function hasPerm(perm, defaultRoles) {
+      return isSuperAdmin() || (
+        hasRbacDoc()
+        && rbacMatrix() is map
+        && userRole() in rbacMatrix()
+        && rbacMatrix()[userRole()] is map
+        && perm in rbacMatrix()[userRole()]
+          ? rbacMatrix()[userRole()][perm] == true
+          : userRole() in defaultRoles
+      );
+    }
+
+    function canEditWorkspace() {
+      return isActiveUser() && hasPerm('act.edit', ['superadmin', 'admin', 'manager', 'staff']);
+    }
+
+    function canDeleteWorkspace() {
+      return isActiveUser() && hasPerm('act.delete', ['superadmin', 'admin', 'manager']);
+    }
+
+    function canManageProducts() {
+      return isActiveUser() && hasPerm('act.manageProducts', ['superadmin', 'admin', 'manager']);
+    }
+
+    function canManageUsers() {
+      return isActiveUser() && hasPerm('act.manageUsers', ['superadmin', 'admin']);
+    }
+
+    function canManageRbac() {
+      return isActiveUser() && hasPerm('act.manageRbac', ['superadmin']);
+    }
+
+    function canManageConfig() {
+      return isActiveUser() && hasPerm('act.manageConfig', ['superadmin', 'admin']);
+    }
+
+    function canViewAudit() {
+      return isActiveUser() && hasPerm('act.viewAudit', ['superadmin', 'admin', 'manager', 'viewer']);
+    }
+
+    function canClearAudit() {
+      return isActiveUser() && hasPerm('act.clearAudit', ['superadmin']);
+    }
+
+    function canResetWorkspace() {
+      return isActiveUser() && hasPerm('act.resetWorkspace', ['superadmin']);
+    }
+
+    function canViewReceipts() {
+      return isActiveUser() && (
+        hasPerm('tab.receipts', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.vending', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.stock', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.match', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.reports', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest'])
+      );
+    }
+
+    function canViewStatements() {
+      return isActiveUser() && (
+        hasPerm('tab.statements', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.match', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.reports', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest'])
+      );
+    }
+
+    function canViewVending() {
+      return isActiveUser() && (
+        hasPerm('tab.vending', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.stock', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.reports', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest'])
+      );
+    }
+
+    function canViewCatalog() {
+      return isActiveUser() && (
+        hasPerm('tab.products', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.receipts', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.vending', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.stock', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.reports', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest'])
+      );
+    }
+
+    function canViewArchives() {
+      return isActiveUser() && (
+        hasPerm('tab.reports', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.receipts', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.statements', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.vending', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.stock', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest']) ||
+        hasPerm('tab.products', ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest'])
+      );
+    }
+
+    // ===== Validation Blueprints =====
+    function isValidRole(r) {
+      return r in ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest'];
+    }
+
+    function isValidUserCreate(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'name', 'role', 'active', 'lastLogin', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'name', 'role', 'active', 'lastLogin', 'createdAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.email is string
+        && data.email.size() <= 200
+        && (request.auth.token.email == null || data.email == request.auth.token.email)
+        && data.name is string
+        && data.name.size() <= 160
+        && isValidRole(data.role)
+        && (isBootstrapAdmin() ? (data.role == 'superadmin') : (data.role == 'guest'))
+        && data.active == true
+        && data.lastLogin is timestamp
+        && data.createdAt is timestamp;
+    }
+
+    function isValidUserData(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'name', 'role', 'active', 'lastLogin', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'name', 'role', 'active', 'lastLogin', 'createdAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.email is string
+        && data.email.size() <= 200
+        && data.name is string
+        && data.name.size() <= 160
+        && isValidRole(data.role)
+        && data.active is bool
+        && data.lastLogin is timestamp
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['userUid', 'userEmail', 'role', 'category', 'action', 'status', 'detail', 'createdAt'])
+        && data.keys().hasOnly(['userUid', 'userEmail', 'role', 'category', 'action', 'status', 'detail', 'createdAt'])
+        && isValidId(data.userUid)
+        && data.userEmail is string && data.userEmail.size() <= 200
+        && data.role is string && data.role.size() <= 60
+        && data.category in ['AUTH', 'RBAC', 'CONFIG', 'DATA', 'EXPORT', 'SECURITY']
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 160
+        && data.status in ['SUCCESS', 'DENIED', 'WARNING']
+        && data.detail is string && data.detail.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    function isValidReceipt(data) {
+      return data.keys().hasAll(['clientId', 'sig', 'name', 'status', 'error', 'header', 'items', 'thumb', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['clientId', 'sig', 'name', 'status', 'error', 'header', 'items', 'thumb', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.clientId is int
+        && data.sig is string && data.sig.size() <= 200
+        && data.name is string && data.name.size() <= 200
+        && data.status in ['queued', 'reading', 'done', 'error']
+        && data.error is string && data.error.size() <= 400
+        && data.header is map
+        && data.items is list && data.items.size() <= 500 && (data.items.size() == 0 || data.items[0] is map)
+        && data.thumb is string && data.thumb.size() <= 350000
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStatement(data) {
+      return data.keys().hasAll(['sig', 'bank', 'name', 'createdSource', 'meta', 'txns', 'validation', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['sig', 'bank', 'name', 'createdIso', 'createdSource', 'meta', 'txns', 'validation', 'carry', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.sig is string && data.sig.size() >= 1 && data.sig.size() <= 200
+        && data.bank is string && data.bank.size() <= 80
+        && data.name is string && data.name.size() <= 200
+        && (!('createdIso' in data) || data.createdIso == null || (data.createdIso is string && data.createdIso.size() <= 64))
+        && data.createdSource is string && data.createdSource.size() <= 120
+        && data.meta is map
+        && data.txns is list && data.txns.size() <= 5000 && (data.txns.size() == 0 || data.txns[0] is map)
+        && data.validation is map
+        && (!('carry' in data) || data.carry == null || data.carry is map)
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVending(data) {
+      return data.keys().hasAll(['sales', 'filePurchases', 'mappings', 'stockEdits', 'updatedByUid', 'updatedAt'])
+        && data.keys().hasOnly(['sales', 'filePurchases', 'mappings', 'stockEdits', 'updatedByUid', 'updatedAt'])
+        && data.sales is list && data.sales.size() <= 10000 && (data.sales.size() == 0 || data.sales[0] is map)
+        && data.filePurchases is list && data.filePurchases.size() <= 5000 && (data.filePurchases.size() == 0 || data.filePurchases[0] is map)
+        && data.mappings is map
+        && data.stockEdits is map
+        && isValidId(data.updatedByUid)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll(['id', 'name', 'sizeLabel', 'brand', 'categoryGroup', 'subCategory', 'barcode', 'supplierAliases', 'vendingAliases', 'active', 'notes', 'updatedByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'sizeLabel', 'brand', 'categoryGroup', 'subCategory', 'defaultPack', 'barcode', 'supplierAliases', 'vendingAliases', 'active', 'notes', 'updatedByUid', 'createdAt', 'updatedAt'])
+        && data.id is int && data.id >= 1
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.sizeLabel is string && data.sizeLabel.size() <= 60
+        && data.brand is string && data.brand.size() <= 80
+        && data.categoryGroup in ['Drink', 'Food & Snacks', 'Other']
+        && data.subCategory is string && data.subCategory.size() <= 80
+        && (!('defaultPack' in data) || data.defaultPack == null || (data.defaultPack is int && data.defaultPack >= 1 && data.defaultPack <= 1000))
+        && data.barcode is string && data.barcode.size() <= 80
+        && data.supplierAliases is list && data.supplierAliases.size() <= 100 && (data.supplierAliases.size() == 0 || data.supplierAliases[0] is string)
+        && data.vendingAliases is list && data.vendingAliases.size() <= 100 && (data.vendingAliases.size() == 0 || data.vendingAliases[0] is string)
+        && data.active is bool
+        && data.notes is string && data.notes.size() <= 400
+        && isValidId(data.updatedByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidArchive(data) {
+      return data.keys().hasAll(['id', 'label', 'periodStart', 'periodEnd', 'receiptsCount', 'statementsCount', 'salesCount', 'receipts', 'statements', 'vending', 'archivedByUid', 'archivedByEmail', 'archivedAt'])
+        && data.keys().hasOnly(['id', 'label', 'periodStart', 'periodEnd', 'receiptsCount', 'statementsCount', 'salesCount', 'receipts', 'statements', 'vending', 'archivedByUid', 'archivedByEmail', 'archivedAt'])
+        && data.id is int && data.id >= 1
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 120
+        && data.periodStart is string && data.periodStart.size() <= 20
+        && data.periodEnd is string && data.periodEnd.size() <= 20
+        && data.receiptsCount is int && data.receiptsCount >= 0
+        && data.statementsCount is int && data.statementsCount >= 0
+        && data.salesCount is int && data.salesCount >= 0
+        && data.receipts is list && data.receipts.size() <= 1000 && (data.receipts.size() == 0 || data.receipts[0] is map)
+        && data.statements is list && data.statements.size() <= 500 && (data.statements.size() == 0 || data.statements[0] is map)
+        && data.vending is map
+        && isValidId(data.archivedByUid)
+        && data.archivedByEmail is string && data.archivedByEmail.size() <= 200
+        && data.archivedAt is timestamp;
+    }
+
+    function isValidSettingBase(data) {
+      return data.keys().hasAll(['updatedBy', 'updatedAt'])
+        && data.updatedBy is string && data.updatedBy.size() <= 200
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSetting(settingId, data) {
+      return isValidSettingBase(data) && (
+        (
+          settingId == 'public'
+          && data.keys().hasOnly(['appName', 'theme', 'themeEnabled', 'accentTheme', 'envLabel', 'logoSrc', 'updatedBy', 'updatedAt'])
+          && (!('appName' in data) || (data.appName is string && data.appName.size() <= 80))
+          && (!('theme' in data) || data.theme in ['light', 'dark', 'system'])
+          && (!('themeEnabled' in data) || data.themeEnabled is bool)
+          && (!('accentTheme' in data) || data.accentTheme in ['teal', 'komas', 'blue', 'indigo', 'amber', 'slate'])
+          && (!('envLabel' in data) || (data.envLabel is string && data.envLabel.size() <= 80))
+          && (!('logoSrc' in data) || (data.logoSrc is string && data.logoSrc.size() <= 250000))
+        ) || (
+          settingId == 'config'
+          && data.keys().hasOnly(['appName', 'theme', 'themeEnabled', 'accentTheme', 'defaultTab', 'envLabel', 'currency', 'timeoutMins', 'maxFail', 'lockMins', 'minPwLen', 'auditCap', 'logExports', 'logDenied', 'updatedBy', 'updatedAt'])
+          && data.appName is string && data.appName.size() <= 80
+          && data.theme in ['light', 'dark', 'system']
+          && data.themeEnabled is bool
+          && data.accentTheme in ['teal', 'komas', 'blue', 'indigo', 'amber', 'slate']
+          && data.defaultTab is string && data.defaultTab.size() <= 32
+          && data.envLabel is string && data.envLabel.size() <= 80
+          && data.currency is string && data.currency.size() <= 12
+          && data.timeoutMins is int
+          && data.auditCap is int
+          && data.logExports is bool
+          && data.logDenied is bool
+        ) || (
+          settingId in ['rbac', 'raci']
+          && data.keys().hasOnly(['matrix', 'updatedBy', 'updatedAt'])
+          && data.matrix is map
+        ) || (
+          settingId == 'report_prefs'
+          && data.keys().hasOnly(['productOverrides', 'keywordRules', 'monthlyExpenses', 'capexItems', 'updatedBy', 'updatedAt'])
+          && data.productOverrides is map
+          && data.keywordRules is list && data.keywordRules.size() <= 500
+          && data.monthlyExpenses is map
+          && (!('capexItems' in data) || (data.capexItems is list && data.capexItems.size() <= 500 && (data.capexItems.size() == 0 || data.capexItems[0] is map)))
+        ) || (
+          settingId == 'legacy_dismissed'
+          && data.keys().hasOnly(['keys', 'updatedBy', 'updatedAt'])
+          && data.keys is list && data.keys.size() <= 2000 && (data.keys.size() == 0 || data.keys[0] is string)
+        ) || (
+          settingId == 'counters'
+          && data.keys().hasOnly(['nextProductId', 'nextArchiveId', 'updatedBy', 'updatedAt'])
+          && (!('nextProductId' in data) || data.nextProductId is int)
+          && (!('nextArchiveId' in data) || data.nextArchiveId is int)
+        ) || (
+          settingId == 'remarks'
+          && data.keys().hasOnly(['items', 'updatedBy', 'updatedAt'])
+          && data.items is list && data.items.size() <= 500 && (data.items.size() == 0 || data.items[0] is map)
+        )
+      );
+    }
+
+    function canWriteSetting(settingId) {
+      return (settingId in ['config', 'public'] && canManageConfig())
+        || (settingId in ['rbac', 'raci'] && canManageRbac())
+        || (settingId == 'report_prefs' && canEditWorkspace())
+        || (settingId == 'remarks' && canEditWorkspace())
+        || (settingId == 'legacy_dismissed' && canManageProducts())
+        || (settingId == 'counters' && (canEditWorkspace() || canManageProducts()));
+    }
+
+    // ===== Collection Rules =====
+
+    // Connection test doc
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // Users (PII isolated: self or Admin only)
+    match /users/{userId} {
+      allow get: if isEmailVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isEmailVerified()
+        && isValidId(userId)
+        && isValidUserCreate(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().lastLogin == request.time;
+      allow update: if isEmailVerified()
+        && isValidId(userId)
+        && isValidUserData(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && (
+          // Self login ping (cannot change role or active)
+          (
+            isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['lastLogin', 'name', 'email'])
+            && incoming().lastLogin == request.time
+            && (request.auth.token.email == null || incoming().email == request.auth.token.email)
+          )
+          // Admin role/status management (cannot edit self or escalate/demote superadmin unless superadmin)
+          || (
+            canManageUsers()
+            && !isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'active', 'name'])
+            && (existing().role != 'superadmin' || isSuperAdmin())
+            && (incoming().role != 'superadmin' || isSuperAdmin())
+          )
+        );
+      allow delete: if canManageUsers()
+        && isValidId(userId)
+        && !isOwner(userId)
+        && (existing().role != 'superadmin' || isSuperAdmin());
+    }
+
+    // Workspace Settings
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && isActiveUser();
+      allow list: if false;
+      allow create: if isValidId(settingId)
+        && isValidSetting(settingId, incoming())
+        && incoming().updatedAt == request.time
+        && canWriteSetting(settingId);
+      allow update: if isValidId(settingId)
+        && isValidSetting(settingId, incoming())
+        && incoming().updatedAt == request.time
+        && canWriteSetting(settingId);
+      allow delete: if false;
+    }
+
+    // Immutable Audit Logs
+    match /audit_logs/{logId} {
+      allow get: if isValidId(logId) && canViewAudit();
+      allow list: if canViewAudit();
+      allow create: if isActiveUser()
+        && isValidId(logId)
+        && isValidAuditLog(incoming())
+        && incoming().userUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if canClearAudit() && isValidId(logId);
+    }
+
+    // Supplier Receipts
+    match /receipts/{receiptId} {
+      allow get: if isValidId(receiptId) && canViewReceipts();
+      allow list: if canViewReceipts();
+      allow create: if canEditWorkspace()
+        && isValidId(receiptId)
+        && isValidReceipt(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if canEditWorkspace()
+        && isValidId(receiptId)
+        && isValidReceipt(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['clientId', 'sig', 'name', 'status', 'error', 'header', 'items', 'thumb', 'updatedAt']);
+      allow delete: if (canDeleteWorkspace() || canResetWorkspace()) && isValidId(receiptId);
+    }
+
+    // Bank Statements
+    match /statements/{statementId} {
+      allow get: if isValidId(statementId) && canViewStatements();
+      allow list: if canViewStatements();
+      allow create: if canEditWorkspace()
+        && isValidId(statementId)
+        && isValidStatement(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if canEditWorkspace()
+        && isValidId(statementId)
+        && isValidStatement(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['sig', 'bank', 'name', 'createdIso', 'createdSource', 'meta', 'txns', 'validation', 'carry', 'updatedAt']);
+      allow delete: if (canDeleteWorkspace() || canResetWorkspace()) && isValidId(statementId);
+    }
+
+    // Vending Workspace
+    match /vending/{workspaceId} {
+      allow get: if isValidId(workspaceId) && canViewVending();
+      allow list: if false;
+      allow create: if canEditWorkspace()
+        && isValidId(workspaceId)
+        && isValidVending(incoming())
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow update: if canEditWorkspace()
+        && isValidId(workspaceId)
+        && isValidVending(incoming())
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['sales', 'filePurchases', 'mappings', 'stockEdits', 'updatedByUid', 'updatedAt']);
+      allow delete: if canResetWorkspace() && isValidId(workspaceId);
+    }
+
+    // Master Product Catalog
+    match /products/{productId} {
+      allow get: if isValidId(productId) && canViewCatalog();
+      allow list: if canViewCatalog();
+      allow create: if canManageProducts()
+        && isValidId(productId)
+        && isValidProduct(incoming())
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if canManageProducts()
+        && isValidId(productId)
+        && isValidProduct(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['id', 'name', 'sizeLabel', 'brand', 'categoryGroup', 'subCategory', 'defaultPack', 'barcode', 'supplierAliases', 'vendingAliases', 'active', 'notes', 'updatedByUid', 'updatedAt']);
+      allow delete: if canManageProducts() && isValidId(productId);
+    }
+
+    // Workspace Archives (Immutable Snapshots)
+    match /archives/{archiveId} {
+      allow get: if isValidId(archiveId) && canViewArchives();
+      allow list: if canViewArchives();
+      allow create: if canEditWorkspace()
+        && isValidId(archiveId)
+        && isValidArchive(incoming())
+        && incoming().archivedByUid == request.auth.uid
+        && incoming().archivedAt == request.time;
+      allow update: if false;
+      allow delete: if (canDeleteWorkspace() || canResetWorkspace()) && isValidId(archiveId);
+    }
+  }
+}
+
+===== FILE: firestore.rules.test.ts =====
+/**
+ * Payload-First Security TDD specification for Firestore Rules.
+ * Documents and verifies the "Dirty Dozen" adversarial payloads against firestore.rules.
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+export interface DirtyDozenCase {
+  id: number;
+  name: string;
+  collection: string;
+  operation: 'get' | 'list' | 'create' | 'update' | 'delete';
+  expected: 'PERMISSION_DENIED';
+  payload?: Record<string, unknown>;
+  assertRulePattern: RegExp;
+}
+
+export const DIRTY_DOZEN_CASES: DirtyDozenCase[] = [
+  {
+    id: 1,
+    name: 'Unauthenticated list on /users',
+    collection: 'users',
+    operation: 'list',
+    expected: 'PERMISSION_DENIED',
+    assertRulePattern: /match \/users\/\{userId\}[\s\S]*allow list:\s*if isAdmin\(\);/,
+  },
+  {
+    id: 2,
+    name: 'Self-role escalation on /users create',
+    collection: 'users',
+    operation: 'create',
+    expected: 'PERMISSION_DENIED',
+    payload: { role: 'superadmin', active: true },
+    assertRulePattern: /isBootstrapAdmin\(\)\s*\?\s*\(data\.role == 'superadmin'\)\s*:\s*\(data\.role == 'guest'\)/,
+  },
+  {
+    id: 3,
+    name: 'Self-role escalation on /users update',
+    collection: 'users',
+    operation: 'update',
+    expected: 'PERMISSION_DENIED',
+    payload: { role: 'admin' },
+    assertRulePattern: /affectedKeys\(\)\.hasOnly\(\['lastLogin', 'name', 'email'\]\)/,
+  },
+  {
+    id: 4,
+    name: 'Unverified email spoofing',
+    collection: 'settings',
+    operation: 'update',
+    expected: 'PERMISSION_DENIED',
+    assertRulePattern: /request\.auth\.token\.email_verified == true/,
+  },
+  {
+    id: 5,
+    name: 'Cross-user PII get on /users',
+    collection: 'users',
+    operation: 'get',
+    expected: 'PERMISSION_DENIED',
+    assertRulePattern: /allow get:\s*if isEmailVerified\(\) && isValidId\(userId\) && \(isOwner\(userId\) \|\| isAdmin\(\)\);/,
+  },
+  {
+    id: 6,
+    name: 'Shadow field injection on /products',
+    collection: 'products',
+    operation: 'create',
+    expected: 'PERMISSION_DENIED',
+    payload: { isSystemVerified: true },
+    assertRulePattern: /isValidProduct\(incoming\(\)\)/,
+  },
+  {
+    id: 7,
+    name: 'Timestamp forgery on /receipts',
+    collection: 'receipts',
+    operation: 'create',
+    expected: 'PERMISSION_DENIED',
+    payload: { createdAt: '2020-01-01T00:00:00Z' },
+    assertRulePattern: /incoming\(\)\.createdAt == request\.time/,
+  },
+  {
+    id: 8,
+    name: 'Creator UID spoofing on /receipts',
+    collection: 'receipts',
+    operation: 'create',
+    expected: 'PERMISSION_DENIED',
+    payload: { createdByUid: 'spoofed-uid' },
+    assertRulePattern: /incoming\(\)\.createdByUid == request\.auth\.uid/,
+  },
+  {
+    id: 9,
+    name: 'Audit log tampering via update',
+    collection: 'audit_logs',
+    operation: 'update',
+    expected: 'PERMISSION_DENIED',
+    assertRulePattern: /match \/audit_logs\/\{logId\}[\s\S]*allow update:\s*if false;/,
+  },
+  {
+    id: 10,
+    name: 'Oversized notes string on /products',
+    collection: 'products',
+    operation: 'create',
+    expected: 'PERMISSION_DENIED',
+    payload: { notes: 'x'.repeat(1000) },
+    assertRulePattern: /data\.notes is string && data\.notes\.size\(\) <= 400/,
+  },
+  {
+    id: 11,
+    name: 'Path ID poisoning on /receipts',
+    collection: 'receipts',
+    operation: 'create',
+    expected: 'PERMISSION_DENIED',
+    assertRulePattern: /isValidId\(receiptId\)/,
+  },
+  {
+    id: 12,
+    name: 'Guest write attempt on /vending',
+    collection: 'vending',
+    operation: 'update',
+    expected: 'PERMISSION_DENIED',
+    assertRulePattern: /match \/vending\/\{workspaceId\}[\s\S]*allow update:\s*if canEditWorkspace\(\)/,
+  },
+];
+
+export function verifyDirtyDozenAgainstRules(rulesFilePath = path.resolve('firestore.rules')): void {
+  const rulesText = fs.readFileSync(rulesFilePath, 'utf8');
+  for (const tc of DIRTY_DOZEN_CASES) {
+    assert.match(
+      rulesText,
+      tc.assertRulePattern,
+      `Dirty Dozen Case #${tc.id} (${tc.name}) guard missing in ${rulesFilePath}`,
+    );
+  }
+}
+
+===== FILE: index.html =====
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Office Paperwork Helper</title>
+    <meta name="description" content="Back-office workspace for supplier receipts, bank statements, vending machine sales, and payment matching with RBAC, audit trail, and light/dark theme." />
+    <meta property="og:title" content="Office Paperwork Helper" />
+    <meta property="og:description" content="Back-office workspace for supplier receipts, bank statements, vending machine sales, and payment matching with RBAC, audit trail, and light/dark theme." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" media="print" onload="this.media='all'" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+
+===== FILE: metadata.json =====
+{
+  "name": "Standalove Vending Machine Purchase, Stock \u0026 Sales",
+  "description": "Back-office workspace for supplier receipts, bank statements, vending machine sales, and payment matching with RBAC, audit trail, and light/dark theme.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
+===== FILE: package.json =====
+{
+  "name": "react-example",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "build": "vite build",
+    "start": "node server.ts",
+    "start:local": "LOCAL_STANDALONE=true NODE_ENV=production node server.ts",
+    "preview": "vite preview",
+    "clean": "rm -rf dist server.js",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@google/genai": "^3.6.1",
+    "@tailwindcss/vite": "^4.3.3",
+    "@types/pg": "^8.23.1",
+    "@vitejs/plugin-react": "^6.1.1",
+    "dotenv": "^17.2.3",
+    "drizzle-kit": "^0.31.11",
+    "drizzle-orm": "^0.45.4",
+    "exceljs": "^4.4.0",
+    "express": "^4.21.2",
+    "firebase": "^13.4.0",
+    "firebase-admin": "^14.5.1",
+    "html-to-image": "^1.11.13",
+    "jspdf": "^4.2.1",
+    "jspdf-autotable": "^5.0.9",
+    "lucide-react": "^0.546.0",
+    "motion": "^12.23.24",
+    "pdfjs-dist": "^6.5.438",
+    "pg": "^8.23.1",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1",
+    "recharts": "^3.11.1",
+    "vite": "^8.3.0"
+  },
+  "devDependencies": {
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "autoprefixer": "^10.4.21",
+    "esbuild": "^0.25.0",
+    "eslint": "^10.16.0",
+    "tailwindcss": "^4.3.3",
+    "tsx": "^4.21.0",
+    "typescript": "^7.0.2"
+  }
+}
+
+===== FILE: server.ts =====
+import 'dotenv/config';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import fs from 'fs';
+import http from 'http';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { GoogleGenAI, ThinkingLevel, Type, type Schema } from '@google/genai';
+import { isLocalInitialized, resolveLocalDbPath } from './src/server/localDb.ts';
+import { createLocalApiRouter } from './src/server/localRoutes.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const GEMINI_DEFAULT_MODEL = 'gemini-4-hydrogen';
+const GEMINI_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+const ALLOWED_GEMINI_MODELS = new Set<string>([
+  'gemini-4-hydrogen',
+  'gemini-3.1-flash-lite',
+]);
+
+const RECEIPT_RESPONSE_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  properties: {
+    error: { type: Type.STRING, nullable: true },
+    supplier: { type: Type.STRING, nullable: true },
+    reg_no: { type: Type.STRING, nullable: true },
+    branch: { type: Type.STRING, nullable: true },
+    receipt_no: { type: Type.STRING, nullable: true },
+    date: { type: Type.STRING, nullable: true },
+    time: { type: Type.STRING, nullable: true },
+    payment_method: { type: Type.STRING, nullable: true },
+    items: {
+      type: Type.ARRAY,
+      nullable: true,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          code: { type: Type.STRING, nullable: true },
+          name: { type: Type.STRING },
+          brand: { type: Type.STRING, nullable: true },
+          size: { type: Type.STRING, nullable: true },
+          qty: { type: Type.NUMBER, nullable: true },
+          unit_price: { type: Type.NUMBER, nullable: true },
+          amount: { type: Type.NUMBER, nullable: true },
+        },
+        required: ['code', 'name', 'brand', 'size', 'qty', 'unit_price', 'amount'],
+      },
+    },
+    total_qty: { type: Type.NUMBER, nullable: true },
+    subtotal: { type: Type.NUMBER, nullable: true },
+    discount: { type: Type.NUMBER, nullable: true },
+    tax: { type: Type.NUMBER, nullable: true },
+    rounding: { type: Type.NUMBER, nullable: true },
+    total: { type: Type.NUMBER, nullable: true },
+    cash_paid: { type: Type.NUMBER, nullable: true },
+    change: { type: Type.NUMBER, nullable: true },
+    notes: { type: Type.STRING, nullable: true },
+  },
+  required: [
+    'error',
+    'supplier',
+    'reg_no',
+    'branch',
+    'receipt_no',
+    'date',
+    'time',
+    'payment_method',
+    'items',
+    'total_qty',
+    'subtotal',
+    'discount',
+    'tax',
+    'rounding',
+    'total',
+    'cash_paid',
+    'change',
+    'notes',
+  ],
+};
+
+const BANK_SCAN_RESPONSE_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  properties: {
+    error: { type: Type.STRING, nullable: true },
+    bank: { type: Type.STRING, nullable: true },
+    account_no: { type: Type.STRING, nullable: true },
+    account_name: { type: Type.STRING, nullable: true },
+    statement_date: { type: Type.STRING, nullable: true },
+    opening_balance: { type: Type.NUMBER, nullable: true },
+    ending_balance: { type: Type.NUMBER, nullable: true },
+    total_debit: { type: Type.NUMBER, nullable: true },
+    total_credit: { type: Type.NUMBER, nullable: true },
+    debit_count: { type: Type.NUMBER, nullable: true },
+    credit_count: { type: Type.NUMBER, nullable: true },
+    rows: {
+      type: Type.ARRAY,
+      nullable: true,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          date: { type: Type.STRING },
+          description: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
+          debit: { type: Type.NUMBER, nullable: true },
+          credit: { type: Type.NUMBER, nullable: true },
+          balance: { type: Type.NUMBER, nullable: true },
+        },
+        required: ['date', 'description', 'debit', 'credit', 'balance'],
+      },
+    },
+  },
+  required: [
+    'error',
+    'bank',
+    'account_no',
+    'account_name',
+    'statement_date',
+    'opening_balance',
+    'ending_balance',
+    'total_debit',
+    'total_credit',
+    'debit_count',
+    'credit_count',
+    'rows',
+  ],
+};
+
+function resolveSchema(schemaKind: unknown): Schema | undefined {
+  if (schemaKind === 'receipt') return RECEIPT_RESPONSE_SCHEMA;
+  if (schemaKind === 'bank_scan') return BANK_SCAN_RESPONSE_SCHEMA;
+  return undefined;
+}
+
+function sanitizeJsonStringControls(raw: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+        out += ch;
+        continue;
+      }
+      if (ch === '\n') {
+        out += '\\n';
+        continue;
+      }
+      if (ch === '\r') {
+        out += '\\r';
+        continue;
+      }
+      if (ch === '\t') {
+        out += '\\t';
+        continue;
+      }
+      const code = ch.charCodeAt(0);
+      if (code < 0x20) {
+        continue;
+      }
+      out += ch;
+    } else {
+      if (ch === '"') inString = true;
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function stripTrailingCommas(raw: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < raw.length && /\s/.test(raw[j])) j++;
+      if (j < raw.length && (raw[j] === '}' || raw[j] === ']')) {
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function tryParseObject(raw: string): Record<string, unknown> | null {
+  const attempts = [raw, stripTrailingCommas(sanitizeJsonStringControls(raw))];
+  for (const text of attempts) {
+    try {
+      const val = JSON.parse(text);
+      if (val && typeof val === 'object') {
+        if (!Array.isArray(val)) return val as Record<string, unknown>;
+        const firstObj = val.find(
+          (item) => item && typeof item === 'object' && !Array.isArray(item),
+        );
+        if (firstObj) return firstObj as Record<string, unknown>;
+      }
+    } catch {
+      // continue
+    }
+  }
+  return null;
+}
+
+function extractBalancedJsonBlocks(raw: string): string[] {
+  const blocks: string[] = [];
+  let inString = false;
+  let escaped = false;
+  let depth = 0;
+  let start = -1;
+  let openChar = '';
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (depth === 0 && (ch === '{' || ch === '[')) {
+      depth = 1;
+      start = i;
+      openChar = ch;
+    } else if (depth > 0) {
+      if ((openChar === '{' && ch === '{') || (openChar === '[' && ch === '[')) {
+        depth++;
+      } else if ((openChar === '{' && ch === '}') || (openChar === '[' && ch === ']')) {
+        depth--;
+        if (depth === 0 && start >= 0) {
+          blocks.push(raw.slice(start, i + 1));
+          start = -1;
+        }
+      }
+    }
+  }
+  return blocks;
+}
+
+function repairTruncatedJsonObject(raw: string): Record<string, unknown> | null {
+  const start = raw.indexOf('{');
+  if (start < 0) return null;
+  const sub = sanitizeJsonStringControls(raw.slice(start));
+
+  const stack: string[] = [];
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < sub.length; i++) {
+    const ch = sub[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{') stack.push('}');
+    else if (ch === '[') stack.push(']');
+    else if ((ch === '}' || ch === ']') && stack[stack.length - 1] === ch) stack.pop();
+  }
+
+  let repaired = sub;
+  if (inString) {
+    if (escaped) repaired = repaired.slice(0, -1);
+    repaired += '"';
+  }
+  repaired = repaired.replace(/,\s*$/, '');
+  // If truncated right after a colon or incomplete key, trim trailing incomplete property
+  repaired = repaired.replace(/,\s*"[^"]*"\s*:\s*$/, '');
+  repaired = repaired.replace(/,\s*"[^"]*"\s*$/, '');
+  repaired = stripTrailingCommas(repaired);
+
+  // Recompute remaining open delimiters after cleanup
+  const finalStack: string[] = [];
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < repaired.length; i++) {
+    const ch = repaired[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{') finalStack.push('}');
+    else if (ch === '[') finalStack.push(']');
+    else if ((ch === '}' || ch === ']') && finalStack[finalStack.length - 1] === ch) {
+      finalStack.pop();
+    }
+  }
+  while (finalStack.length > 0) {
+    repaired += finalStack.pop();
+  }
+  return tryParseObject(repaired);
+}
+
+function extractJsonObjectFromModelText(rawText: string): Record<string, unknown> | null {
+  const txt = String(rawText || '').trim();
+  if (!txt) return null;
+
+  const candidates: string[] = [];
+  const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
+  let m: RegExpExecArray | null;
+  while ((m = fenceRegex.exec(txt)) !== null) {
+    if (m[1]?.trim()) candidates.push(m[1].trim());
+  }
+  candidates.push(txt.replace(/^```(?:json)?\s*|\s*```$/gi, '').trim());
+
+  for (const c of candidates) {
+    const direct = tryParseObject(c);
+    if (direct) return direct;
+    const blocks = extractBalancedJsonBlocks(c);
+    for (const blk of blocks) {
+      const parsedBlk = tryParseObject(blk);
+      if (parsedBlk) return parsedBlk;
+    }
+  }
+
+  return repairTruncatedJsonObject(txt);
+}
+
+function getGeminiClient(timeoutMs = 60_000): GoogleGenAI | null {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      timeout: timeoutMs,
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err = new Error(`${label} timed out after ${Math.round(ms / 1000)}s`);
+      (err as Error & { name: string }).name = 'TimeoutError';
+      reject(err);
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+function resolveModel(requested: unknown): string {
+  if (typeof requested === 'string' && ALLOWED_GEMINI_MODELS.has(requested.trim())) {
+    return requested.trim();
+  }
+  return GEMINI_DEFAULT_MODEL;
+}
+
+function mapGeminiError(err: unknown): {
+  httpStatus: number;
+  code: string;
+  message: string;
+} {
+  const anyErr = err as {
+    name?: string;
+    status?: number;
+    code?: number | string;
+    message?: string;
+    cause?: { code?: string };
+  };
+  const status = typeof anyErr?.status === 'number' ? anyErr.status : 0;
+  const errCode = String(anyErr?.code || anyErr?.cause?.code || '');
+  const message = String(anyErr?.message || 'Gemini API request failed');
+
+  if (
+    status === 0 &&
+    (/ENOTFOUND|EAI_AGAIN|ENETUNREACH|ECONNREFUSED|EHOSTUNREACH/i.test(errCode) ||
+      /fetch failed|networkerror|enotfound|eai_again|enetunreach|getaddrinfo/i.test(message))
+  ) {
+    return {
+      httpStatus: 503,
+      code: 'offline',
+      message:
+        'Internet connection is unavailable. AI reading will resume once your PC is online; local database and file imports still work offline.',
+    };
+  }
+
+  if (
+    status === 504 ||
+    anyErr?.name === 'TimeoutError' ||
+    anyErr?.name === 'AbortError' ||
+    /timed out|DEADLINE_EXCEEDED|ETIMEDOUT|ESOCKETTIMEDOUT/i.test(message)
+  ) {
+    return { httpStatus: 504, code: 'timeout', message };
+  }
+  if (
+    status === 401 ||
+    status === 403 ||
+    /API key not valid|API_KEY_INVALID|PERMISSION_DENIED/i.test(message)
+  ) {
+    return { httpStatus: 401, code: 'bad_key', message };
+  }
+  if (/insufficient_quota|credit balance|billing/i.test(message)) {
+    return { httpStatus: 402, code: 'no_credit', message };
+  }
+  if (status === 429 || /RESOURCE_EXHAUSTED|rate limit|quota/i.test(message)) {
+    return { httpStatus: 429, code: 'rate_limited', message };
+  }
+  if (status === 404 || (status === 400 && /model/i.test(message))) {
+    return { httpStatus: 400, code: 'bad_model', message };
+  }
+  if (status === 400 && /image|mime|inline/i.test(message)) {
+    return { httpStatus: 400, code: 'image_rejected', message };
+  }
+  return { httpStatus: 502, code: 'upstream_error', message };
+}
+
+interface IncomingImage {
+  mimeType: string;
+  data: string;
+}
+
+function parseImagesInput(raw: unknown): IncomingImage[] {
+  if (raw == null) return [];
+  if (!Array.isArray(raw)) {
+    throw { httpStatus: 400, code: 'image_rejected', message: 'images must be an array' };
+  }
+  if (raw.length > 10) {
+    throw { httpStatus: 400, code: 'too_many_parts', message: 'Maximum 10 images per request' };
+  }
+  return raw.map((item) => {
+    const img = item as Partial<IncomingImage>;
+    const mimeType = typeof img?.mimeType === 'string' ? img.mimeType.trim() : 'image/jpeg';
+    const data = typeof img?.data === 'string' ? img.data.trim() : '';
+    if (!/^image\/(jpeg|jpg|png|webp)$/i.test(mimeType) || !data) {
+      throw {
+        httpStatus: 400,
+        code: 'image_rejected',
+        message: 'Invalid image payload or mime type',
+      };
+    }
+    return {
+      mimeType: mimeType === 'image/jpg' ? 'image/jpeg' : mimeType,
+      data,
+    };
+  });
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '50mb' }));
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true });
+  });
+
+  app.get('/api/runtime', (_req: Request, res: Response) => {
+    const standalone =
+      process.env.LOCAL_STANDALONE === 'true' || process.env.OFFLINE_MODE === 'true';
+    let localInitialized = false;
+    let localDbPath = '';
+    try {
+      localInitialized = isLocalInitialized();
+      localDbPath = resolveLocalDbPath();
+    } catch {
+      // ignore
+    }
+    res.json({
+      defaultMode: standalone ? 'local' : 'firebase',
+      standaloneForced: standalone,
+      localAvailable: true,
+      localInitialized,
+      localDbPath,
+      aiConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
+    });
+  });
+
+  app.use('/api/local', createLocalApiRouter());
+
+  // ===== Gemini AI Endpoints =====
+  app.get('/api/gemini/status', (_req: Request, res: Response) => {
+    const configured = Boolean((process.env.GEMINI_API_KEY || '').trim());
+    res.json({
+      configured,
+      fastModel: GEMINI_FALLBACK_MODEL,
+      deepModel: GEMINI_DEFAULT_MODEL,
+      models: Array.from(ALLOWED_GEMINI_MODELS),
+    });
+  });
+
+  app.get('/api/gemini/models', (_req: Request, res: Response) => {
+    res.json({
+      models: Array.from(ALLOWED_GEMINI_MODELS),
+    });
+  });
+
+  app.post('/api/gemini/test', async (req: Request, res: Response) => {
+    const ai = getGeminiClient(25_000);
+    if (!ai) {
+      res.status(503).json({
+        code: 'no_key',
+        message: 'GEMINI_API_KEY is not configured in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const model = resolveModel(req.body?.model);
+    try {
+      const response = await withTimeout(
+        ai.models.generateContent({
+          model,
+          contents: 'Reply with the single word OK.',
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        }),
+        25_000,
+        'Gemini connection test',
+      );
+      res.json({ reply: (response.text || 'OK').trim(), model });
+    } catch (err) {
+      const mapped = mapGeminiError(err);
+      res.status(mapped.httpStatus).json({ code: mapped.code, message: mapped.message });
+    }
+  });
+
+  app.post('/api/gemini/json', async (req: Request, res: Response) => {
+    const ai = getGeminiClient(90_000);
+    if (!ai) {
+      res.status(503).json({
+        code: 'no_key',
+        message: 'GEMINI_API_KEY is not configured in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+    if (!prompt || prompt.length > 120_000) {
+      res.status(400).json({
+        code: 'bad_request',
+        message: 'Prompt is required and must be under 120,000 characters.',
+      });
+      return;
+    }
+
+    let images: IncomingImage[] = [];
+    try {
+      images = parseImagesInput(req.body?.images);
+    } catch (err) {
+      const e = err as { httpStatus?: number; code?: string; message?: string };
+      res.status(e.httpStatus || 400).json({
+        code: e.code || 'image_rejected',
+        message: e.message || 'Invalid images',
+      });
+      return;
+    }
+
+    const modelTier = req.body?.modelTier === 'complex' ? 'complex' : 'default';
+    const requestedModel = resolveModel(req.body?.model);
+    const responseSchema = resolveSchema(req.body?.schemaKind);
+
+    const parts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> = [
+      ...images.map((img) => ({
+        inlineData: {
+          mimeType: img.mimeType,
+          data: img.data,
+        },
+      })),
+      {
+        text: `${prompt}\n\nReply with one JSON object only, no other text.`,
+      },
+    ];
+
+    const callModel = async (
+      targetModel: string,
+      level: ThinkingLevel,
+      timeoutMs: number,
+      useSchema: boolean,
+    ) =>
+      withTimeout(
+        ai.models.generateContent({
+          model: targetModel,
+          contents: [{ role: 'user', parts }],
+          config: {
+            responseMimeType: 'application/json',
+            ...(useSchema && responseSchema ? { responseSchema } : {}),
+            thinkingConfig: { thinkingLevel: level },
+          },
+        }),
+        timeoutMs,
+        `Gemini document extraction (${targetModel})`,
+      );
+
+    const isRetryableError = (err: unknown): boolean => {
+      const anyErr = err as { name?: string; status?: number; message?: string };
+      const status = typeof anyErr?.status === 'number' ? anyErr.status : 0;
+      const msg = String(anyErr?.message || '');
+      return (
+        status === 503 ||
+        status === 504 ||
+        status === 429 ||
+        anyErr?.name === 'TimeoutError' ||
+        /UNAVAILABLE|DEADLINE_EXCEEDED|RESOURCE_EXHAUSTED|high demand|temporarily unavailable|timed out/i.test(
+          msg,
+        )
+      );
+    };
+
+    try {
+      const primaryLevel = modelTier === 'complex' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW;
+      const primaryTimeoutMs = requestedModel === GEMINI_DEFAULT_MODEL ? 25_000 : 45_000;
+      let response;
+      const started = Date.now();
+      try {
+        response = await callModel(requestedModel, primaryLevel, primaryTimeoutMs, true);
+      } catch (firstErr) {
+        if (!isRetryableError(firstErr) || Date.now() - started > 45_000) {
+          throw firstErr;
+        }
+        const nextModel =
+          requestedModel === GEMINI_DEFAULT_MODEL ? GEMINI_FALLBACK_MODEL : requestedModel;
+        await new Promise((r) => setTimeout(r, 500));
+        response = await callModel(nextModel, ThinkingLevel.LOW, 35_000, true);
+      }
+
+      const isComplete = (obj: Record<string, unknown> | null): boolean => {
+        if (!obj) return false;
+        if (req.body?.schemaKind === 'receipt') {
+          return obj.error != null || 'items' in obj || 'total' in obj;
+        }
+        if (req.body?.schemaKind === 'bank_scan') {
+          return obj.error != null || 'rows' in obj;
+        }
+        return true;
+      };
+
+      let parsed = extractJsonObjectFromModelText(String(response.text || ''));
+      if (!isComplete(parsed)) {
+        // Retry once cleanly with fast fallback model / low thinking if incomplete or unparseable
+        const retryModel =
+          requestedModel === GEMINI_DEFAULT_MODEL ? GEMINI_FALLBACK_MODEL : requestedModel;
+        try {
+          const retryRes = await callModel(retryModel, ThinkingLevel.LOW, 35_000, true);
+          const retryParsed = extractJsonObjectFromModelText(String(retryRes.text || ''));
+          if (isComplete(retryParsed)) {
+            parsed = retryParsed;
+            response = retryRes;
+          }
+        } catch {
+          // Keep original failure handling below
+        }
+      }
+
+      if (!parsed) {
+        const finishReason = response.candidates?.[0]?.finishReason || 'UNKNOWN';
+        console.warn(
+          `[gemini/json] Could not parse JSON (model=${requestedModel}, finishReason=${finishReason}, len=${String(response.text || '').length})`,
+        );
+        res.status(502).json({
+          code: 'invalid_json',
+          message: `Model output could not be parsed as JSON (${finishReason}).`,
+        });
+        return;
+      }
+
+      res.json({ data: parsed });
+    } catch (err) {
+      const mapped = mapGeminiError(err);
+      res.status(mapped.httpStatus).json({ code: mapped.code, message: mapped.message });
+    }
+  });
+
+  const httpServer = http.createServer(app);
+
+  if (process.env.NODE_ENV !== 'production') {
+    const vitePromise = import('vite').then(({ createServer: createViteServer }) =>
+      createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: process.env.DISABLE_HMR !== 'true',
+          ws: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        },
+        appType: 'spa',
+      }),
+    );
+    vitePromise.catch((err) => {
+      console.error('Failed to initialize Vite dev middleware:', err);
+    });
+    app.use(async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const vite = await vitePromise;
+        vite.middlewares(req, res, next);
+      } catch (err) {
+        next(err);
+      }
+    });
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.get('*', (_req: Request, res: Response) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
+  }
+
+  const standalone =
+    process.env.LOCAL_STANDALONE === 'true' || process.env.OFFLINE_MODE === 'true';
+  const port = Number(process.env.PORT) || (standalone ? 5002 : 3000);
+  httpServer.on('error', (err) => {
+    console.error('HTTP server error:', err);
+    process.exit(1);
+  });
+  httpServer.listen(port, '0.0.0.0', () => {
+    if (standalone) {
+      isLocalInitialized();
+      console.log(
+        `Office Paperwork Helper (LOCAL SQLITE MODE) running at http://localhost:${port} Â· DB: ${resolveLocalDbPath()}`,
+      );
+    } else {
+      console.log(`Office Paperwork Helper server listening on http://0.0.0.0:${port}`);
+    }
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});
+
+===== FILE: tsconfig.json =====
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "experimentalDecorators": true,
+    "useDefineForClassFields": false,
+    "module": "ESNext",
+    "types": ["vite/client"],
+    "lib": [
+      "ES2022",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "skipLibCheck": true,
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "moduleDetection": "force",
+    "allowJs": true,
+    "jsx": "react-jsx",
+    "paths": {
+      "@/*": [
+        "./*"
+      ]
+    },
+    "allowImportingTsExtensions": true,
+    "noEmit": true
+  },
+  "exclude": ["dist"]
+}
+
+===== FILE: vite.config.ts =====
+import tailwindcss from '@tailwindcss/vite';
+import react from '@vitejs/plugin-react';
+import fs from 'fs';
+import path from 'path';
+import {fileURLToPath} from 'url';
+import {defineConfig} from 'vite';
+
+const rootDir = path.dirname(fileURLToPath(import.meta.url));
+
+export default defineConfig(() => {
+  return {
+    plugins: [
+      react(),
+      tailwindcss(),
+      // Copies src/assets into dist/ so root-relative URLs like
+      // "/src/assets/images/..." (e.g. generate_image output) still resolve
+      // in production builds. Do not remove.
+      {
+        name: 'copy-unbundled-src-assets',
+        apply: 'build',
+        closeBundle(error?: Error): void {
+          if (error) {
+            return;
+          }
+          const distDir = path.resolve(rootDir, 'dist');
+          const srcAssets = path.resolve(rootDir, 'src/assets');
+          const distAssets = path.resolve(distDir, 'src/assets');
+          if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
+            fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+          }
+        },
+      },
+    ],
+    resolve: {
+      alias: {
+        '@': path.resolve(rootDir, '.'),
+      },
+    },
+    server: {
+      // HMR is disabled in AI Studio via DISABLE_HMR env var.
+      // Do not modifyâ€”file watching is disabled to prevent flickering during agent edits.
+      hmr: process.env.DISABLE_HMR !== 'true',
+      // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
+      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+    },
+  };
+});
+
