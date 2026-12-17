@@ -296,6 +296,46 @@ service cloud.firestore {
         && data.archivedAt is timestamp;
     }
 
+    function isValidDirectoryCard(data, cardId) {
+      return data.keys().hasAll(['id', 'kind', 'title', 'badge', 'description', 'footerLabel', 'ctaLabel', 'accent', 'icon', 'target', 'htmlContent', 'coverImage', 'visibility', 'enabled', 'order', 'builtin', 'updatedByUid', 'updatedByEmail', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'kind', 'title', 'badge', 'description', 'footerLabel', 'ctaLabel', 'accent', 'icon', 'target', 'htmlContent', 'coverImage', 'visibility', 'enabled', 'order', 'builtin', 'updatedByUid', 'updatedByEmail', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.id == cardId
+        && data.kind in ['builtin', 'native-plugin', 'iframe-url', 'external-url', 'html-widget']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && data.badge is string && data.badge.size() <= 60
+        && data.description is string && data.description.size() <= 320
+        && data.footerLabel is string && data.footerLabel.size() <= 60
+        && data.ctaLabel is string && data.ctaLabel.size() >= 1 && data.ctaLabel.size() <= 40
+        && data.accent in ['emerald', 'amber', 'sky', 'indigo', 'rose']
+        && data.icon in ['images', 'calculator', 'sparkles', 'package', 'blocks', 'globe', 'filecode', 'database', 'wrench']
+        && data.target is string && data.target.size() <= 1000
+        && data.htmlContent is string && data.htmlContent.size() <= 450000
+        && data.coverImage is string && data.coverImage.size() <= 250000
+        && data.visibility in ['public', 'staff', 'admin']
+        && data.enabled is bool
+        && data.order is int && data.order >= 0 && data.order <= 9999
+        && data.builtin is bool
+        && isValidId(data.updatedByUid)
+        && data.updatedByEmail is string && data.updatedByEmail.size() <= 200
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPluginRecord(data) {
+      return data.keys().hasAll(['pluginId', 'recordKey', 'title', 'payload', 'visibility', 'ownerUid', 'ownerEmail', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['pluginId', 'recordKey', 'title', 'payload', 'visibility', 'ownerUid', 'ownerEmail', 'createdAt', 'updatedAt'])
+        && isValidId(data.pluginId)
+        && data.recordKey is string && data.recordKey.size() >= 1 && data.recordKey.size() <= 128 && data.recordKey.matches('^[a-zA-Z0-9_.\\-]+$')
+        && data.title is string && data.title.size() <= 200
+        && data.payload is map && data.payload.keys().size() <= 100
+        && data.visibility in ['private', 'team', 'public']
+        && isValidId(data.ownerUid)
+        && data.ownerEmail is string && data.ownerEmail.size() <= 200
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidSettingBase(data) {
       return data.keys().hasAll(['updatedBy', 'updatedAt'])
         && data.updatedBy is string && data.updatedBy.size() <= 200
@@ -526,6 +566,67 @@ service cloud.firestore {
       allow update: if false;
       allow delete: if (canDeleteWorkspace() || canResetWorkspace()) && isValidId(archiveId);
     }
+
+    // Main Directory CMS Cards (public cards readable by anyone; staff/admin cards gated; Admin-managed)
+    match /directory_cards/{cardId} {
+      allow get: if isValidId(cardId) && (
+        existing().visibility == 'public'
+        || (isActiveUser() && (existing().visibility == 'staff' || isAdmin()))
+      );
+      allow list: if resource.data.visibility == 'public'
+        || (isActiveUser() && (resource.data.visibility == 'staff' || isAdmin()));
+      allow create: if canManageConfig()
+        && isValidId(cardId)
+        && isValidDirectoryCard(incoming(), cardId)
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if canManageConfig()
+        && isValidId(cardId)
+        && isValidDirectoryCard(incoming(), cardId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'kind', 'title', 'badge', 'description', 'footerLabel', 'ctaLabel',
+          'accent', 'icon', 'target', 'htmlContent', 'coverImage',
+          'visibility', 'enabled', 'order', 'builtin',
+          'updatedByUid', 'updatedByEmail', 'updatedAt'
+        ]);
+      allow delete: if canManageConfig() && isValidId(cardId);
+    }
+
+    // Central Shared Plugin Records (scoped by pluginId + visibility)
+    match /plugin_records/{recordId} {
+      allow get: if isValidId(recordId) && (
+        existing().visibility == 'public'
+        || (isActiveUser() && (existing().visibility == 'team' || existing().ownerUid == request.auth.uid || isAdmin()))
+      );
+      allow list: if resource.data.visibility == 'public'
+        || (isActiveUser() && (resource.data.visibility == 'team' || resource.data.ownerUid == request.auth.uid || isAdmin()));
+      allow create: if isActiveUser()
+        && isValidId(recordId)
+        && isValidPluginRecord(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (incoming().visibility != 'public' || isAdmin());
+      allow update: if isActiveUser()
+        && isValidId(recordId)
+        && isValidPluginRecord(incoming())
+        && incoming().pluginId == existing().pluginId
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (existing().ownerUid == request.auth.uid || isAdmin())
+        && (incoming().visibility != 'public' || isAdmin())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['recordKey', 'title', 'payload', 'visibility', 'updatedAt']);
+      allow delete: if isActiveUser()
+        && isValidId(recordId)
+        && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
   }
 }
+
 

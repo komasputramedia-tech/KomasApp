@@ -7,7 +7,8 @@ export type StudioPage =
   | 'qr-reader'
   | 'library'
   | 'settings'
-  | 'operations';
+  | 'operations'
+  | 'plugin';
 
 export type ImageSize = '1K' | '2K' | '4K';
 

@@ -1924,6 +1924,119 @@ async function startServer() {
     }
   });
 
+  // ------------------------------------------------------------
+  // Main Directory CMS & Central Plugin Store (Local SQLite / JSON)
+  // ------------------------------------------------------------
+  const {
+    deleteLocalPluginRecord,
+    getLocalPluginStoreInfo,
+    listLocalDirectoryCards,
+    listLocalPluginRecords,
+    replaceLocalDirectoryCards,
+    upsertLocalPluginRecord,
+  } = await import('./src/server/pluginStore.ts');
+
+  app.get('/api/directory-cards', async (_req: Request, res: Response) => {
+    try {
+      const [info, cards] = await Promise.all([
+        getLocalPluginStoreInfo(),
+        listLocalDirectoryCards(),
+      ]);
+      res.json({ ...info, cards });
+    } catch (err) {
+      res.status(500).json({
+        error: 'DIRECTORY_LOAD_FAILED',
+        message: err instanceof Error ? err.message : 'Failed to load directory cards.',
+      });
+    }
+  });
+
+  app.put('/api/directory-cards', async (req: Request, res: Response) => {
+    if (!isLocalLoopbackRequest(req) && process.env.NODE_ENV === 'production') {
+      res.status(403).json({
+        error: 'CLOUD_FIRESTORE_REQUIRED',
+        message: 'In cloud production mode, save Directory CMS changes via Firebase Admin sign-in.',
+      });
+      return;
+    }
+    const rawCards = req.body?.cards;
+    if (!Array.isArray(rawCards)) {
+      res.status(400).json({ error: 'INVALID_CARDS', message: 'cards must be an array.' });
+      return;
+    }
+    try {
+      const cards = await replaceLocalDirectoryCards(rawCards);
+      res.json({ ok: true, cards });
+    } catch (err) {
+      res.status(400).json({
+        error: 'DIRECTORY_SAVE_FAILED',
+        message: err instanceof Error ? err.message : 'Failed to save directory cards.',
+      });
+    }
+  });
+
+  app.get('/api/plugin-records/:pluginId', async (req: Request, res: Response) => {
+    try {
+      const records = await listLocalPluginRecords(String(req.params.pluginId || ''));
+      res.json({ records });
+    } catch (err) {
+      res.status(400).json({
+        error: 'PLUGIN_RECORDS_LOAD_FAILED',
+        message: err instanceof Error ? err.message : 'Failed to load plugin records.',
+      });
+    }
+  });
+
+  app.put('/api/plugin-records/:pluginId', async (req: Request, res: Response) => {
+    if (!isLocalLoopbackRequest(req) && process.env.NODE_ENV === 'production') {
+      res.status(403).json({
+        error: 'CLOUD_FIRESTORE_REQUIRED',
+        message: 'In cloud production mode, plugin writes use Central Firestore.',
+      });
+      return;
+    }
+    try {
+      const record = await upsertLocalPluginRecord({
+        id: String(req.body?.id || ''),
+        pluginId: String(req.params.pluginId || ''),
+        recordKey: String(req.body?.recordKey || ''),
+        title: String(req.body?.title || ''),
+        payload:
+          req.body?.payload && typeof req.body.payload === 'object' ? req.body.payload : {},
+        visibility: req.body?.visibility,
+        ownerEmail: typeof req.body?.ownerEmail === 'string' ? req.body.ownerEmail : 'local-pc',
+      });
+      res.json({ ok: true, record });
+    } catch (err) {
+      res.status(400).json({
+        error: 'PLUGIN_RECORD_SAVE_FAILED',
+        message: err instanceof Error ? err.message : 'Failed to save plugin record.',
+      });
+    }
+  });
+
+  app.delete('/api/plugin-records/:pluginId/:recordId', async (req: Request, res: Response) => {
+    if (!isLocalLoopbackRequest(req) && process.env.NODE_ENV === 'production') {
+      res.status(403).json({
+        error: 'CLOUD_FIRESTORE_REQUIRED',
+        message: 'In cloud production mode, plugin deletes use Central Firestore.',
+      });
+      return;
+    }
+    try {
+      const deleted = await deleteLocalPluginRecord(
+        String(req.params.pluginId || ''),
+        String(req.params.recordId || ''),
+      );
+      res.json({ ok: true, deleted });
+    } catch (err) {
+      res.status(400).json({
+        error: 'PLUGIN_RECORD_DELETE_FAILED',
+        message: err instanceof Error ? err.message : 'Failed to delete plugin record.',
+      });
+    }
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

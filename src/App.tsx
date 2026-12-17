@@ -1,5 +1,7 @@
-import { useEffect, useState } from 'react';
-import { Moon, Sun } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
+import { doc, getDoc } from 'firebase/firestore';
+import { Lock, LogOut, Moon, Sun } from 'lucide-react';
 import { TopBar } from './components/TopBar';
 import { HomeDirectoryPage } from './components/HomeDirectoryPage';
 import { HallGalleryPage } from './components/HallGalleryPage';
@@ -10,7 +12,23 @@ import { QrReaderPage } from './components/QrReaderPage';
 import { LibraryPage } from './components/LibraryPage';
 import { SettingsPage } from './components/SettingsPage';
 import { OperationsWorkspace } from './components/OperationsWorkspace';
+import { PluginViewerPage } from './components/PluginViewerPage';
+import { AdminAccessGate } from './components/AdminAccessGate';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { auth, db, googleAuthProvider } from './lib/firebase';
+import {
+  buildBuiltinDefaultCards,
+  canAccessDirectoryCard,
+  filterVisibleDirectoryCards,
+  resolveDirectoryAccess,
+} from './plugins/directoryCmsLogic';
+import {
+  loadInitialDirectoryCards,
+  saveDirectoryCardsToLocalServer,
+} from './plugins/directoryCmsService';
+import { formatAuthErrorMessage } from './services/authError';
+import { ALL_NATIVE_PLUGINS } from './plugins/registry';
+import type { DirectoryCardConfig } from './plugins/types';
 import type {
   DecodedQrRecord,
   GeneratedImageRecord,
@@ -47,8 +65,14 @@ import {
   saveTheme,
 } from './utils/storage';
 
-function readInitialPageFromHash(): StudioPage {
-  const hash = window.location.hash.replace('#', '');
+function readRouteFromHash(): { page: StudioPage; pluginId: string | null } {
+  const hash = window.location.hash.replace(/^#/, '');
+  if (hash.startsWith('plugin/')) {
+    const id = hash.slice('plugin/'.length).trim();
+    if (id) {
+      return { page: 'plugin', pluginId: id };
+    }
+  }
   if (
     hash === 'home' ||
     hash === 'hall-gallery' ||
@@ -60,13 +84,15 @@ function readInitialPageFromHash(): StudioPage {
     hash === 'settings' ||
     hash === 'operations'
   ) {
-    return hash;
+    return { page: hash, pluginId: null };
   }
-  return 'home';
+  return { page: 'home', pluginId: null };
 }
 
 export default function App() {
-  const [activePage, setActivePage] = useState<StudioPage>(readInitialPageFromHash);
+  const initialRoute = readRouteFromHash();
+  const [activePage, setActivePage] = useState<StudioPage>(initialRoute.page);
+  const [activePluginId, setActivePluginId] = useState<string | null>(initialRoute.pluginId);
   const [theme, setTheme] = useState<'dark' | 'light'>(loadTheme);
   const [branding, setBranding] = useState<StudioBranding>(loadBranding);
   const [hallPricing, setHallPricing] = useState<HallPricingConfig>(loadHallPricingConfig);
@@ -76,13 +102,45 @@ export default function App() {
   const [savedQrCodes, setSavedQrCodes] = useState<SavedQrRecord[]>(loadSavedQrCodes);
   const [scanHistory, setScanHistory] = useState<DecodedQrRecord[]>(loadScanHistory);
   const [publicShortLinks, setPublicShortLinks] = useState<PublicShortLinkRecord[]>(
-    loadPublicShortLinks
+    loadPublicShortLinks,
   );
+
+  const [directoryCards, setDirectoryCards] = useState<DirectoryCardConfig[]>(() =>
+    buildBuiltinDefaultCards(ALL_NATIVE_PLUGINS),
+  );
+  const [localPluginEngine, setLocalPluginEngine] = useState<'sqlite' | 'json' | 'browser'>('sqlite');
+  const [localPluginDbPath, setLocalPluginDbPath] = useState<string>('data/plugins.db');
+  const [authUserInfo, setAuthUserInfo] = useState<{
+    uid: string;
+    email: string | null;
+    emailVerified: boolean;
+    firestoreRole: string | null;
+    firestoreActive: boolean | null;
+  } | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authActionError, setAuthActionError] = useState<string | null>(null);
 
   const [pendingQrLogo, setPendingQrLogo] = useState<string | null>(null);
   const [pendingQrPayload, setPendingQrPayload] = useState<string | null>(null);
   const [pendingQrPreset, setPendingQrPreset] = useState<QrGeneratorPreset | null>(null);
   const [pendingImagePreset, setPendingImagePreset] = useState<ImageStudioPreset | null>(null);
+
+  const isLocalHost =
+    typeof window !== 'undefined' &&
+    (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') &&
+    new URLSearchParams(window.location.search).get('preview') !== 'public';
+
+  const directoryAccess = useMemo(
+    () =>
+      resolveDirectoryAccess({
+        isLocalHost,
+        emailVerified: Boolean(authUserInfo?.emailVerified),
+        email: authUserInfo?.email,
+        firestoreRole: authUserInfo?.firestoreRole,
+        firestoreActive: authUserInfo?.firestoreActive,
+      }),
+    [isLocalHost, authUserInfo],
+  );
 
   // Sync dark class on <html>
   useEffect(() => {
@@ -109,11 +167,76 @@ export default function App() {
   // Sync URL hash for back/forward navigation
   useEffect(() => {
     const handleHashChange = () => {
-      setActivePage(readInitialPageFromHash());
+      const next = readRouteFromHash();
+      setActivePage(next.page);
+      setActivePluginId(next.pluginId);
     };
     window.addEventListener('hashchange', handleHashChange);
     return () => window.removeEventListener('hashchange', handleHashChange);
   }, []);
+
+  // Refresh Main Directory CMS cards from Local PC SQLite & Central Firestore
+  const refreshDirectoryCards = useCallback(async (includeProtected: boolean) => {
+    try {
+      const res = await loadInitialDirectoryCards(ALL_NATIVE_PLUGINS, {
+        includeStaffAndAdmin: includeProtected,
+      });
+      setDirectoryCards(res.cards);
+      setLocalPluginEngine(res.localEngine);
+      setLocalPluginDbPath(res.localDbPath);
+    } catch {
+      // Keep current cards if offline
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void refreshDirectoryCards(isLocalHost);
+    const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      if (!fbUser || !fbUser.emailVerified) {
+        if (!cancelled) {
+          setAuthUserInfo(null);
+          void refreshDirectoryCards(isLocalHost);
+        }
+        return;
+      }
+
+      let firestoreRole: string | null = null;
+      let firestoreActive: boolean | null = null;
+      try {
+        const snap = await getDoc(doc(db, 'users', fbUser.uid));
+        if (snap.exists()) {
+          const data = snap.data() as Record<string, unknown>;
+          firestoreRole = typeof data.role === 'string' ? data.role : null;
+          firestoreActive = typeof data.active === 'boolean' ? data.active : null;
+        }
+      } catch {
+        // Fallback to bootstrap email check if offline or user doc uncreated
+      }
+
+      if (cancelled) return;
+      const nextInfo = {
+        uid: fbUser.uid,
+        email: fbUser.email,
+        emailVerified: fbUser.emailVerified,
+        firestoreRole,
+        firestoreActive,
+      };
+      setAuthUserInfo(nextInfo);
+      const nextAccess = resolveDirectoryAccess({
+        isLocalHost,
+        emailVerified: nextInfo.emailVerified,
+        email: nextInfo.email,
+        firestoreRole,
+        firestoreActive,
+      });
+      void refreshDirectoryCards(nextAccess.isStaffAccess || nextAccess.isAdminAccess);
+    });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [refreshDirectoryCards, isLocalHost]);
 
   // Check local server health / API key presence
   useEffect(() => {
@@ -129,13 +252,86 @@ export default function App() {
       });
   }, []);
 
-  const navigate = (page: StudioPage) => {
+  const navigate = (page: StudioPage, pluginId?: string) => {
     setActivePage(page);
-    if (window.location.hash !== `#${page}`) {
-      window.location.hash = page;
+    if (page === 'plugin' && pluginId) {
+      setActivePluginId(pluginId);
+      const targetHash = `plugin/${pluginId}`;
+      if (window.location.hash !== `#${targetHash}`) {
+        window.location.hash = targetHash;
+      }
+    } else {
+      setActivePluginId(null);
+      if (window.location.hash !== `#${page}`) {
+        window.location.hash = page;
+      }
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
+
+  const handleOpenDirectoryCard = (card: DirectoryCardConfig) => {
+    if (card.kind === 'builtin') {
+      if (
+        card.id === 'hall-gallery' ||
+        card.id === 'hall-calculator' ||
+        card.id === 'image-studio' ||
+        card.id === 'operations'
+      ) {
+        navigate(card.id);
+        return;
+      }
+    }
+    if (card.kind === 'external-url' && card.target) {
+      window.location.assign(card.target);
+      return;
+    }
+    navigate('plugin', card.id);
+  };
+
+  const handleSaveDirectoryCards = async (next: DirectoryCardConfig[]) => {
+    setDirectoryCards(next);
+    await saveDirectoryCardsToLocalServer(next);
+  };
+
+  const handleResetDirectoryCards = async () => {
+    const defaults = buildBuiltinDefaultCards(ALL_NATIVE_PLUGINS);
+    setDirectoryCards(defaults);
+    await saveDirectoryCardsToLocalServer(defaults);
+  };
+
+  const handleGoogleSignIn = async () => {
+    setAuthBusy(true);
+    setAuthActionError(null);
+    try {
+      await signInWithPopup(auth, googleAuthProvider);
+    } catch (err) {
+      setAuthActionError(formatAuthErrorMessage(err));
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleGoogleSignOut = async () => {
+    setAuthActionError(null);
+    await signOut(auth);
+  };
+
+  const visibleDirectoryCards = useMemo(
+    () =>
+      filterVisibleDirectoryCards(directoryCards, {
+        isAuthenticated: directoryAccess.isStaffAccess,
+        isAdmin: directoryAccess.isAdminAccess,
+      }),
+    [directoryCards, directoryAccess],
+  );
+
+  const activePluginCard = useMemo(
+    () =>
+      activePage === 'plugin' && activePluginId
+        ? directoryCards.find((c) => c.id === activePluginId) || null
+        : null,
+    [activePage, activePluginId, directoryCards],
+  );
 
   const handleUseImageAsQrLogo = (dataUrl: string) => {
     setPendingQrLogo(dataUrl);
@@ -212,6 +408,73 @@ export default function App() {
     );
   }
 
+  if (activePage === 'plugin') {
+    const fallbackCard: DirectoryCardConfig = activePluginCard || {
+      id: activePluginId || 'unknown-plugin',
+      kind: 'native-plugin',
+      title: activePluginId || 'Plugin',
+      badge: 'Plugin',
+      description: '',
+      footerLabel: '',
+      ctaLabel: 'Open',
+      accent: 'emerald',
+      icon: 'blocks',
+      target: activePluginId || '',
+      htmlContent: '',
+      coverImage: '',
+      visibility: 'public',
+      enabled: true,
+      order: 999,
+      builtin: false,
+      updatedAt: new Date().toISOString(),
+    };
+    const canViewPlugin = canAccessDirectoryCard(fallbackCard, {
+      isAuthenticated: directoryAccess.isStaffAccess,
+      isAdmin: directoryAccess.isAdminAccess,
+    });
+    if (!canViewPlugin) {
+      return (
+        <div className="min-h-screen flex flex-col komas-light-canvas komas-dark-canvas text-slate-900 dark:text-slate-100">
+          <TopBar
+            activePage={activePage}
+            onNavigate={(page) => navigate(page)}
+            branding={branding}
+            theme={theme}
+            onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+          />
+          <main className="flex-1">
+            <AdminAccessGate
+              title={`${fallbackCard.title} — Restricted App`}
+              description={
+                fallbackCard.visibility === 'admin'
+                  ? 'This app card is restricted to Administrators only.'
+                  : 'This app card is restricted to authorized Staff and Administrators.'
+              }
+              signedInEmail={authUserInfo?.email}
+              roleLabel={directoryAccess.roleLabel}
+              authError={authActionError}
+              busy={authBusy}
+              onGoogleSignIn={() => void handleGoogleSignIn()}
+              onSignOut={() => void handleGoogleSignOut()}
+              onBackToDirectory={() => navigate('home')}
+            />
+          </main>
+        </div>
+      );
+    }
+    return (
+      <ErrorBoundary>
+        <PluginViewerPage
+          card={fallbackCard}
+          branding={branding}
+          theme={theme}
+          onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+          onNavigate={(page) => navigate(page)}
+        />
+      </ErrorBoundary>
+    );
+  }
+
   return (
     <div className="min-h-screen flex flex-col komas-light-canvas komas-dark-canvas text-slate-900 dark:text-slate-100 transition-colors duration-150">
       {/* Top gradient bar when on Home Directory (no menu), full TopBar otherwise */}
@@ -220,7 +483,7 @@ export default function App() {
       ) : (
         <TopBar
           activePage={activePage}
-          onNavigate={navigate}
+          onNavigate={(page) => navigate(page)}
           branding={branding}
           theme={theme}
           onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
@@ -235,7 +498,10 @@ export default function App() {
             savedQrCodes={savedQrCodes}
             scanHistory={scanHistory}
             hallConfig={hallPricing}
-            onNavigate={navigate}
+            cards={visibleDirectoryCards}
+            onOpenCard={handleOpenDirectoryCard}
+            canManageCms={directoryAccess.isAdminAccess}
+            onOpenManageCms={() => navigate('settings')}
           />
         )}
 
@@ -275,12 +541,14 @@ export default function App() {
             initialPreset={pendingQrPreset}
             onClearInitialPreset={() => setPendingQrPreset(null)}
             onSaveQr={(record) => setSavedQrCodes(saveQrRecord(record))}
-            onPublicLinkCreated={(link) =>
-              setPublicShortLinks(savePublicShortLink(link))
-            }
-            onOpenShortLinkSettings={() => navigate('settings')}
-          />
-        )}
+              onPublicLinkCreated={(link) =>
+                setPublicShortLinks(savePublicShortLink(link))
+              }
+              onOpenShortLinkSettings={
+                directoryAccess.isAdminAccess ? () => navigate('settings') : undefined
+              }
+            />
+          )}
 
         {activePage === 'qr-reader' && (
           <QrReaderPage
@@ -311,33 +579,52 @@ export default function App() {
             onReuseImageStyle={handleReuseImageStyle}
             onDuplicateImage={handleDuplicateImage}
             onUseImageAsLogo={handleUseImageAsQrLogo}
-            onOpenSettings={() => navigate('settings')}
+            onOpenSettings={
+              directoryAccess.isAdminAccess ? () => navigate('settings') : undefined
+            }
           />
         )}
 
-        {activePage === 'settings' && (
-          <SettingsPage
-            branding={branding}
-            onUpdateBranding={(next) => setBranding(saveBranding(next))}
-            onResetBranding={() => setBranding(resetBranding())}
-            publicShortLinks={publicShortLinks}
-            onDeletePublicShortLink={(id) =>
-              setPublicShortLinks(deletePublicShortLink(id))
-            }
-            onSendUrlToQr={handleEditInGenerator}
-            savedImages={savedImages}
-            savedQrCodes={savedQrCodes}
-            scanHistory={scanHistory}
-            onImportBackup={(raw) => {
-              const restored = importLocalBackup(raw);
-              if (restored.branding) setBranding(restored.branding);
-              if (restored.savedImages) setSavedImages(restored.savedImages);
-              if (restored.savedQrCodes) setSavedQrCodes(restored.savedQrCodes);
-              if (restored.scanHistory) setScanHistory(restored.scanHistory);
-              if (restored.publicShortLinks) setPublicShortLinks(restored.publicShortLinks);
-            }}
-          />
-        )}
+        {activePage === 'settings' &&
+          (directoryAccess.isAdminAccess ? (
+            <SettingsPage
+              branding={branding}
+              onUpdateBranding={(next) => setBranding(saveBranding(next))}
+              onResetBranding={() => setBranding(resetBranding())}
+              publicShortLinks={publicShortLinks}
+              onDeletePublicShortLink={(id) =>
+                setPublicShortLinks(deletePublicShortLink(id))
+              }
+              onSendUrlToQr={handleEditInGenerator}
+              savedImages={savedImages}
+              savedQrCodes={savedQrCodes}
+              scanHistory={scanHistory}
+              onImportBackup={(raw) => {
+                const restored = importLocalBackup(raw);
+                if (restored.branding) setBranding(restored.branding);
+                if (restored.savedImages) setSavedImages(restored.savedImages);
+                if (restored.savedQrCodes) setSavedQrCodes(restored.savedQrCodes);
+                if (restored.scanHistory) setScanHistory(restored.scanHistory);
+                if (restored.publicShortLinks) setPublicShortLinks(restored.publicShortLinks);
+              }}
+              directoryCards={directoryCards}
+              localPluginEngine={localPluginEngine}
+              localPluginDbPath={localPluginDbPath}
+              onSaveDirectoryCards={handleSaveDirectoryCards}
+              onResetDirectoryCards={handleResetDirectoryCards}
+              onOpenDirectoryCard={handleOpenDirectoryCard}
+            />
+          ) : (
+            <AdminAccessGate
+              signedInEmail={authUserInfo?.email}
+              roleLabel={directoryAccess.roleLabel}
+              authError={authActionError}
+              busy={authBusy}
+              onGoogleSignIn={() => void handleGoogleSignIn()}
+              onSignOut={() => void handleGoogleSignOut()}
+              onBackToDirectory={() => navigate('home')}
+            />
+          ))}
       </main>
 
       {/* Branded Footer with Copyright, Quick Links & Theme Control */}
@@ -394,13 +681,50 @@ export default function App() {
                 <span aria-hidden="true">·</span>
               </>
             )}
-            <button
-              type="button"
-              onClick={() => navigate('settings')}
-              className="hover:text-[#008744] dark:hover:text-emerald-300 transition-colors cursor-pointer"
-            >
-              Settings &amp; Config
-            </button>
+            {directoryAccess.isAdminAccess ? (
+              <button
+                type="button"
+                onClick={() => navigate('settings')}
+                className="hover:text-[#008744] dark:hover:text-emerald-300 transition-colors cursor-pointer"
+              >
+                Settings &amp; Config
+              </button>
+            ) : authUserInfo ? (
+              <button
+                type="button"
+                onClick={() => void handleGoogleSignOut()}
+                className="inline-flex items-center gap-1 hover:text-rose-500 transition-colors cursor-pointer"
+                title={`Signed in as ${authUserInfo.email || authUserInfo.uid} (${directoryAccess.roleLabel})`}
+              >
+                <LogOut className="w-3 h-3" />
+                <span>{directoryAccess.roleLabel} · Sign Out</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void handleGoogleSignIn()}
+                disabled={authBusy}
+                className="inline-flex items-center gap-1 text-slate-400 dark:text-slate-500 hover:text-[#008744] dark:hover:text-emerald-300 transition-colors cursor-pointer"
+                title="Staff or Admin Google Sign-In"
+              >
+                <Lock className="w-3 h-3" />
+                <span>{authBusy ? 'Signing in...' : 'Admin Login'}</span>
+              </button>
+            )}
+            {directoryAccess.isAdminAccess && authUserInfo && (
+              <>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={() => void handleGoogleSignOut()}
+                  className="inline-flex items-center gap-1 hover:text-rose-500 transition-colors cursor-pointer"
+                  title={`Signed in as ${authUserInfo.email || authUserInfo.uid}`}
+                >
+                  <LogOut className="w-3 h-3" />
+                  <span>Sign Out</span>
+                </button>
+              </>
+            )}
           </div>
 
           <div className="inline-flex items-center gap-1 p-1 rounded-lg border border-emerald-900/15 dark:border-emerald-500/25 bg-slate-100/90 dark:bg-[#0B1520]">

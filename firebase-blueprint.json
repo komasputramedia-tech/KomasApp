@@ -428,6 +428,175 @@
         }
       },
       "required": ["id", "label", "periodStart", "periodEnd", "receiptsCount", "statementsCount", "salesCount", "receipts", "statements", "vending", "archivedByUid", "archivedByEmail", "archivedAt"]
+    },
+    "DirectoryCard": {
+      "title": "DirectoryCard",
+      "description": "Main Directory CMS card configuration for built-in suites, native plugins, external/embedded AI Studio apps, and single-file HTML widgets.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Card and plugin identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": {
+          "type": "string",
+          "description": "Launch mode for the card.",
+          "enum": ["builtin", "native-plugin", "iframe-url", "external-url", "html-widget"]
+        },
+        "title": {
+          "type": "string",
+          "description": "Card heading displayed in the Main Directory.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "badge": {
+          "type": "string",
+          "description": "Short uppercase category label.",
+          "maxLength": 60
+        },
+        "description": {
+          "type": "string",
+          "description": "Card summary description.",
+          "maxLength": 320
+        },
+        "footerLabel": {
+          "type": "string",
+          "description": "Metadata footer label on the card.",
+          "maxLength": 60
+        },
+        "ctaLabel": {
+          "type": "string",
+          "description": "Action button label.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "accent": {
+          "type": "string",
+          "description": "Card accent color theme.",
+          "enum": ["emerald", "amber", "sky", "indigo", "rose"]
+        },
+        "icon": {
+          "type": "string",
+          "description": "Lucide icon identifier.",
+          "enum": ["images", "calculator", "sparkles", "package", "blocks", "globe", "filecode", "database", "wrench"]
+        },
+        "target": {
+          "type": "string",
+          "description": "Plugin ID, route ID, or HTTPS app URL.",
+          "maxLength": 1000
+        },
+        "htmlContent": {
+          "type": "string",
+          "description": "Optional standalone HTML source for html-widget cards.",
+          "maxLength": 450000
+        },
+        "coverImage": {
+          "type": "string",
+          "description": "Optional cover image URL or compact data URL.",
+          "maxLength": 250000
+        },
+        "visibility": {
+          "type": "string",
+          "description": "Directory visibility audience.",
+          "enum": ["public", "staff", "admin"]
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether the card is shown in the Main Directory."
+        },
+        "order": {
+          "type": "integer",
+          "description": "Display sort index (0-9999)."
+        },
+        "builtin": {
+          "type": "boolean",
+          "description": "Whether this card represents a built-in core suite."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of last editor.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedByEmail": {
+          "type": "string",
+          "description": "Email of last editor.",
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": ["id", "kind", "title", "badge", "description", "footerLabel", "ctaLabel", "accent", "icon", "target", "htmlContent", "coverImage", "visibility", "enabled", "order", "builtin", "updatedByUid", "updatedByEmail", "createdAt", "updatedAt"]
+    },
+    "PluginRecord": {
+      "title": "PluginRecord",
+      "description": "Namespaced structured record shared across plugins in the central database.",
+      "type": "object",
+      "properties": {
+        "pluginId": {
+          "type": "string",
+          "description": "Owning plugin identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "recordKey": {
+          "type": "string",
+          "description": "Plugin-scoped record key.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_.\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Human-readable record title.",
+          "maxLength": 200
+        },
+        "payload": {
+          "type": "object",
+          "description": "Structured map payload stored by the plugin."
+        },
+        "visibility": {
+          "type": "string",
+          "description": "Record access scope.",
+          "enum": ["private", "team", "public"]
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Creator Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "description": "Creator email address.",
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": ["pluginId", "recordKey", "title", "payload", "visibility", "ownerUid", "ownerEmail", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -462,7 +631,16 @@
     "/archives/{archiveId}": {
       "schema": { "$ref": "#/entities/WorkspaceArchive" },
       "description": "Immutable archived period batches."
+    },
+    "/directory_cards/{cardId}": {
+      "schema": { "$ref": "#/entities/DirectoryCard" },
+      "description": "Main Directory CMS cards synced across devices."
+    },
+    "/plugin_records/{recordId}": {
+      "schema": { "$ref": "#/entities/PluginRecord" },
+      "description": "Shared central plugin data records scoped by pluginId."
     }
   }
 }
+
 

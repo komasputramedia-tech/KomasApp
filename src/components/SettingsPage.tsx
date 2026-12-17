@@ -13,6 +13,7 @@ import {
   Pencil,
   Play,
   Plus,
+  Power,
   QrCode,
   RefreshCw,
   RotateCcw,
@@ -31,8 +32,11 @@ import type {
 } from '../types/studio';
 import {
   downloadCookbookHtml,
+  downloadStopServer5002Bat,
   downloadWindowsBat,
 } from '../utils/pcLauncherFiles';
+import type { DirectoryCardConfig } from '../plugins/types';
+import { DirectoryCmsSection } from './DirectoryCmsSection';
 
 interface SettingsPageProps {
   branding: StudioBranding;
@@ -45,6 +49,12 @@ interface SettingsPageProps {
   savedQrCodes: SavedQrRecord[];
   scanHistory: DecodedQrRecord[];
   onImportBackup: (raw: unknown) => void;
+  directoryCards: DirectoryCardConfig[];
+  localPluginEngine: 'sqlite' | 'json' | 'browser';
+  localPluginDbPath: string;
+  onSaveDirectoryCards: (next: DirectoryCardConfig[]) => Promise<void>;
+  onResetDirectoryCards: () => Promise<void>;
+  onOpenDirectoryCard: (card: DirectoryCardConfig) => void;
 }
 
 export function SettingsPage({
@@ -58,6 +68,12 @@ export function SettingsPage({
   savedQrCodes,
   scanHistory,
   onImportBackup,
+  directoryCards,
+  localPluginEngine,
+  localPluginDbPath,
+  onSaveDirectoryCards,
+  onResetDirectoryCards,
+  onOpenDirectoryCard,
 }: SettingsPageProps) {
   const [endpoints, setEndpoints] = useState<AiEndpointInfo[]>([]);
   const [dynamicLinks, setDynamicLinks] = useState<DynamicShortLinkRecord[]>([]);
@@ -395,6 +411,16 @@ npm.cmd run dev`;
           </button>
         </div>
       </div>
+
+      {/* 00. Main Directory CMS & Plug-and-Play Plugins */}
+      <DirectoryCmsSection
+        cards={directoryCards}
+        localEngine={localPluginEngine}
+        localDbPath={localPluginDbPath}
+        onSaveCards={onSaveDirectoryCards}
+        onResetCards={onResetDirectoryCards}
+        onOpenCard={onOpenDirectoryCard}
+      />
 
       {/* 01. Workspace Branding */}
       <section className="p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1520] space-y-5">
@@ -959,6 +985,15 @@ npm.cmd run dev`;
             >
               <Download className="w-3.5 h-3.5" />
               Download .bat Launcher
+            </button>
+
+            <button
+              type="button"
+              onClick={downloadStopServer5002Bat}
+              className="px-3.5 py-2 text-xs font-semibold rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-950/50 text-rose-700 dark:text-rose-300 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            >
+              <Power className="w-3.5 h-3.5" />
+              Download Stop :5002 .bat
             </button>
 
             <button
