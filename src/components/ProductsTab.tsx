@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Download,
   Edit3,
+  FileSpreadsheet,
   GitMerge,
   Layers,
   Maximize2,
@@ -43,6 +44,7 @@ import {
   type LegacyImportCandidate,
 } from '../services/productCatalogLogic';
 import { CatalogProductPicker } from './CatalogProductPicker';
+import { CatalogExcelImportModal } from './CatalogExcelImportModal';
 import { loadMemory, saveMemory } from '../services/receiptLogic';
 import {
   SortTh,
@@ -248,6 +250,7 @@ export const ProductsTab: React.FC<ProductsTabProps> = ({
 
   // Review & Confirm Legacy Import Wizard
   const [importOpen, setImportOpen] = useState(false);
+  const [excelImportOpen, setExcelImportOpen] = useState(false);
   const [importExpanded, setImportExpanded] = useState(false);
   const [importCandidates, setImportCandidates] = useState<
     LegacyImportCandidate[]
@@ -1030,6 +1033,15 @@ export const ProductsTab: React.FC<ProductsTabProps> = ({
             <>
               <button
                 type="button"
+                onClick={() => setExcelImportOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg oh-btn-alt text-xs font-medium cursor-pointer"
+                title="Import products from an Excel (.xlsx, .xlsm) or CSV spreadsheet"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-[var(--accent)]" />
+                <span>Import Excel</span>
+              </button>
+              <button
+                type="button"
                 onClick={openImportWizard}
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg oh-btn-alt text-xs font-medium cursor-pointer"
               >
@@ -1374,12 +1386,20 @@ export const ProductsTab: React.FC<ProductsTabProps> = ({
                       <div className="space-y-2">
                         <div>No master products registered yet.</div>
                         {canManage && (
-                          <div className="flex items-center justify-center gap-2">
+                          <div className="flex flex-wrap items-center justify-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setExcelImportOpen(true)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg oh-btn-primary text-xs font-medium cursor-pointer"
+                            >
+                              <FileSpreadsheet className="w-3.5 h-3.5" />
+                              <span>Import from Excel</span>
+                            </button>
                             {legacySummary.totalCount > 0 && (
                               <button
                                 type="button"
                                 onClick={openImportWizard}
-                                className="px-3 py-1.5 rounded-lg oh-btn-primary text-xs font-medium cursor-pointer"
+                                className="px-3 py-1.5 rounded-lg oh-btn-alt text-xs font-medium cursor-pointer"
                               >
                                 Review & Confirm Import ({legacySummary.totalCount})
                               </button>
@@ -2721,6 +2741,23 @@ export const ProductsTab: React.FC<ProductsTabProps> = ({
           </div>
         </div>
       )}
+
+      <CatalogExcelImportModal
+        open={excelImportOpen}
+        onClose={() => setExcelImportOpen(false)}
+        existingProducts={products}
+        reportPrefs={reportPrefs}
+        canManage={canManage}
+        onBulkImportProducts={onBulkImportProducts}
+        onLogData={onLogData}
+        onImportComplete={({ createdCount, updatedCount, fileName }) => {
+          setExcelImportOpen(false);
+          setStatusMsg({
+            text: `Imported "${fileName}": ${createdCount} created, ${updatedCount} merged/updated.`,
+            tone: 'ok',
+          });
+        }}
+      />
     </div>
   );
 };

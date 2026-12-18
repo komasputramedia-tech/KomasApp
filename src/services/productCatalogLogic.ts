@@ -1,3 +1,4 @@
+import ExcelJS from 'exceljs';
 import type {
   CatalogProduct,
   CatalogProductInput,
@@ -27,7 +28,12 @@ import {
   normalizeCatalogSizeLabel,
   parseCatalogIdFromRef,
 } from './stockCore.ts';
-import { classifyReportProduct, groupForSubCategory } from './reportKpiLogic.ts';
+import {
+  ALL_SUBCATEGORIES_BY_GROUP,
+  REPORT_CATEGORY_GROUPS,
+  classifyReportProduct,
+  groupForSubCategory,
+} from './reportKpiLogic.ts';
 import {
   buildXlsx,
   triggerDownload,
@@ -679,4 +685,498 @@ export async function exportCatalogProductsXlsx(
   triggerDownload(fn, await buildXlsx(specs));
   return fn;
 }
+
+export interface ExcelCatalogImportRow {
+  rowKey: string;
+  rowNumber: number;
+  excelId?: number | null;
+  selected: boolean;
+  alreadyRegistered: boolean;
+  matchedExistingId?: number;
+  matchedExistingLabel?: string;
+  name: string;
+  sizeLabel: string;
+  brand: string;
+  categoryGroup: ProductCategoryGroup;
+  subCategory: ProductSubCategory;
+  defaultPack: number | null;
+  barcode: string;
+  supplierAliases: string[];
+  vendingAliases: string[];
+  active: boolean;
+  notes: string;
+}
+
+export interface ExcelCatalogImportParseResult {
+  rows: ExcelCatalogImportRow[];
+  skippedRows: number;
+  matchedColumns: string[];
+  warnings: string[];
+  sheetName: string;
+}
+
+const ALL_VALID_SUBCATEGORIES: ProductSubCategory[] = [
+  ...ALL_SUBCATEGORIES_BY_GROUP.Drink,
+  ...ALL_SUBCATEGORIES_BY_GROUP['Food & Snacks'],
+  ...ALL_SUBCATEGORIES_BY_GROUP.Other,
+];
+
+function splitImportAliases(raw: string): string[] {
+  return String(raw || '')
+    .split(/[\n,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function parseCatalogDelimitedText(text: string): string[][] {
+  const cleanText = String(text || '').replace(/^\uFEFF/, '');
+  const firstLine = cleanText.split(/\r?\n/)[0] || '';
+  const commaCount = (firstLine.match(/,/g) || []).length;
+  const tabCount = (firstLine.match(/\t/g) || []).length;
+  const sep = tabCount > commaCount ? '\t' : ',';
+
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < cleanText.length; i++) {
+    const ch = cleanText[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (cleanText[i + 1] === '"') {
+          cell += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === sep) {
+      row.push(cell.trim());
+      cell = '';
+    } else if (ch === '\r') {
+      // handled on \n or EOF
+    } else if (ch === '\n') {
+      row.push(cell.trim());
+      if (row.some((v) => v !== '')) {
+        rows.push(row);
+      }
+      row = [];
+      cell = '';
+    } else {
+      cell += ch;
+    }
+  }
+  row.push(cell.trim());
+  if (row.some((v) => v !== '')) {
+    rows.push(row);
+  }
+  return rows;
+}
+
+export function resolveExcelSubCategory(
+  rawSub: string,
+  rawGroup: string,
+  fallbackName: string,
+  reportPrefs: ReportVendingPrefs,
+): { categoryGroup: ProductCategoryGroup; subCategory: ProductSubCategory } {
+  const subNorm = normCatalogText(rawSub);
+  if (subNorm) {
+    const exact = ALL_VALID_SUBCATEGORIES.find(
+      (s) => normCatalogText(s) === subNorm,
+    );
+    if (exact) {
+      return {
+        categoryGroup: exact === 'Uncategorized' ? 'Other' : groupForSubCategory(exact),
+        subCategory: exact,
+      };
+    }
+    const partial = ALL_VALID_SUBCATEGORIES.find(
+      (s) =>
+        normCatalogText(s).includes(subNorm) || subNorm.includes(normCatalogText(s)),
+    );
+    if (partial) {
+      return {
+        categoryGroup: partial === 'Uncategorized' ? 'Other' : groupForSubCategory(partial),
+        subCategory: partial,
+      };
+    }
+  }
+
+  const cls = classifyReportProduct(
+    [fallbackName, rawSub, rawGroup].filter(Boolean).join(' '),
+    reportPrefs,
+  );
+  let categoryGroup =
+    cls.subCategory !== 'Uncategorized' ? groupForSubCategory(cls.subCategory) : cls.group;
+
+  const grpNorm = normCatalogText(rawGroup);
+  if (grpNorm && cls.subCategory === 'Uncategorized') {
+    if (grpNorm.includes('drink') || grpNorm.includes('bev')) categoryGroup = 'Drink';
+    else if (grpNorm.includes('food') || grpNorm.includes('snack')) categoryGroup = 'Food & Snacks';
+    else if (grpNorm.includes('other')) categoryGroup = 'Other';
+  }
+
+  return { categoryGroup, subCategory: cls.subCategory };
+}
+
+function parseActiveCell(raw: string): boolean {
+  const v = String(raw || '').trim().toLowerCase();
+  if (!v) return true;
+  if (/^(archived|inactive|disabled|false|no|0|off)$/.test(v)) return false;
+  return true;
+}
+
+function parsePackCell(raw: string): number | null {
+  const cleaned = String(raw || '').replace(/,/g, '').trim();
+  if (!cleaned) return null;
+  const num = Number(cleaned);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return Math.round(num);
+}
+
+function headerMatches(header: string, rx: RegExp): boolean {
+  return rx.test(header.replace(/\s+/g, ' ').trim());
+}
+
+export function parseCatalogImportMatrix(
+  matrix: string[][],
+  existingProducts: CatalogProduct[],
+  reportPrefs: ReportVendingPrefs,
+  sheetName = 'Sheet1',
+): ExcelCatalogImportParseResult {
+  if (!Array.isArray(matrix) || matrix.length < 2) {
+    return {
+      rows: [],
+      skippedRows: 0,
+      matchedColumns: [],
+      warnings: ['No data rows found. Add at least a header row and one product row.'],
+      sheetName,
+    };
+  }
+
+  const nameHeaderRx = /^(product\s*name|canonical\s*name|item\s*name|sku\s*name|product|name|item|description)$/i;
+  let headerRowIdx = 0;
+  for (let i = 0; i < Math.min(6, matrix.length); i++) {
+    if (matrix[i].some((c) => headerMatches(String(c || ''), nameHeaderRx))) {
+      headerRowIdx = i;
+      break;
+    }
+  }
+
+  const headers = matrix[headerRowIdx].map((c) => String(c || '').trim());
+  const findCol = (rx: RegExp) => headers.findIndex((h) => h && headerMatches(h, rx));
+
+  const cId = findCol(/^(id|product\s*id|sku\s*id|#)$/i);
+  let cName = findCol(/^(product\s*name|canonical\s*name|item\s*name|sku\s*name)$/i);
+  if (cName < 0) cName = findCol(/^(product|name|item|description)$/i);
+  const cSize = findCol(/^(size\s*\/?\s*weight|size|weight|volume|pack\s*size|uom)$/i);
+  const cBrand = findCol(/^(brand|manufacturer|maker)$/i);
+  const cGroup = findCol(/^(category\s*group|group|dept|department)$/i);
+  const cSub = findCol(/^(sub[\s_-]*category|category|type)$/i);
+  const cPack = findCol(/^(default\s*pack|units\s*\/?\s*pack|qty\s*per\s*pack|pack|ctn\s*qty|units)$/i);
+  const cBarcode = findCol(/^(barcode|ean|upc|sku\s*code|sku|code)$/i);
+  const cStatus = findCol(/^(status|active)$/i);
+  const cSupAliases = findCol(/^(supplier\s*aliases?|receipt\s*aliases?|supplier\s*names?)$/i);
+  const cVendAliases = findCol(/^(vending\s*aliases?|machine\s*aliases?|vending\s*names?)$/i);
+  const cNotes = findCol(/^(notes?|remark|remarks|comment)$/i);
+
+  if (cName < 0) {
+    return {
+      rows: [],
+      skippedRows: matrix.length,
+      matchedColumns: [],
+      warnings: [
+        'Could not find a "Product Name" (or "Name" / "Product" / "Item") column in the header row.',
+      ],
+      sheetName,
+    };
+  }
+
+  const matchedColumns = [
+    ['ID', cId],
+    ['Product Name', cName],
+    ['Size / Weight', cSize],
+    ['Brand', cBrand],
+    ['Category Group', cGroup],
+    ['Sub-Category', cSub],
+    ['Default Pack', cPack],
+    ['Barcode', cBarcode],
+    ['Status', cStatus],
+    ['Supplier Aliases', cSupAliases],
+    ['Vending Aliases', cVendAliases],
+    ['Notes', cNotes],
+  ]
+    .filter(([, idx]) => Number(idx) >= 0)
+    .map(([label]) => String(label));
+
+  const index = buildCatalogIndex(existingProducts);
+  const dedupedMap = new Map<string, ExcelCatalogImportRow>();
+  let skippedRows = 0;
+
+  for (let rIdx = headerRowIdx + 1; rIdx < matrix.length; rIdx++) {
+    const row = matrix[rIdx] || [];
+    const rawName = String(row[cName] ?? '').trim();
+    if (!rawName || /^total$/i.test(rawName)) {
+      if (row.some((c) => String(c || '').trim())) skippedRows++;
+      continue;
+    }
+
+    const excelId = cId >= 0 ? parsePackCell(String(row[cId] ?? '')) : null;
+    const rawSize = cSize >= 0 ? String(row[cSize] ?? '').trim() : '';
+    const cleaned = rawSize
+      ? { productName: rawName, productKey: normCatalogText(rawName) }
+      : cleanProductForStock(rawName);
+    const canonicalName = (cleaned.productName || rawName).trim();
+    const sizeParsed = rawSize
+      ? normalizeCatalogSizeLabel(rawSize)
+      : extractSizeWeight(rawName);
+
+    const brand = cBrand >= 0 ? String(row[cBrand] ?? '').trim() : '';
+    const rawGroup = cGroup >= 0 ? String(row[cGroup] ?? '').trim() : '';
+    const rawSub = cSub >= 0 ? String(row[cSub] ?? '').trim() : '';
+    const { categoryGroup, subCategory } = resolveExcelSubCategory(
+      rawSub,
+      rawGroup,
+      canonicalName,
+      reportPrefs,
+    );
+    const defaultPack = cPack >= 0 ? parsePackCell(String(row[cPack] ?? '')) : null;
+    const barcode = cBarcode >= 0 ? String(row[cBarcode] ?? '').trim() : '';
+    const active = cStatus >= 0 ? parseActiveCell(String(row[cStatus] ?? '')) : true;
+    const supAliases =
+      cSupAliases >= 0 ? splitImportAliases(String(row[cSupAliases] ?? '')) : [];
+    const vendAliases =
+      cVendAliases >= 0 ? splitImportAliases(String(row[cVendAliases] ?? '')) : [];
+    const notes = cNotes >= 0 ? String(row[cNotes] ?? '').trim() : '';
+
+    if (!rawSize && normCatalogText(canonicalName) !== normCatalogText(rawName)) {
+      if (!supAliases.some((a) => normCatalogText(a) === normCatalogText(rawName))) {
+        supAliases.unshift(rawName);
+      }
+    }
+
+    const normKey = `${normCatalogText(canonicalName)}::${sizeParsed.sizeKey}`;
+    const existing = dedupedMap.get(normKey);
+    if (existing) {
+      const mergeSet = (cur: string[], add: string[]) => {
+        const seen = new Set(cur.map((s) => normCatalogText(s)));
+        const out = [...cur];
+        add.forEach((a) => {
+          const nk = normCatalogText(a);
+          if (a && nk && !seen.has(nk)) {
+            seen.add(nk);
+            out.push(a);
+          }
+        });
+        return out;
+      };
+      existing.supplierAliases = mergeSet(existing.supplierAliases, supAliases);
+      existing.vendingAliases = mergeSet(existing.vendingAliases, vendAliases);
+      if (existing.excelId == null && excelId != null) existing.excelId = excelId;
+      if (!existing.brand && brand) existing.brand = brand;
+      if (existing.defaultPack == null && defaultPack != null) existing.defaultPack = defaultPack;
+      if (!existing.barcode && barcode) existing.barcode = barcode;
+      if (!existing.notes && notes) existing.notes = notes;
+      continue;
+    }
+
+    const matchedExisting = matchCatalogProductForReceiptItem(
+      { code: barcode, name: canonicalName, size: sizeParsed.sizeLabel, desc: notes },
+      existingProducts,
+      index,
+    );
+
+    dedupedMap.set(normKey, {
+      rowKey: `${normKey}__${rIdx + 1}`,
+      rowNumber: rIdx + 1,
+      excelId,
+      selected: true,
+      alreadyRegistered: Boolean(matchedExisting),
+      matchedExistingId: matchedExisting?.id,
+      matchedExistingLabel: matchedExisting
+        ? formatCatalogProductLabel(matchedExisting)
+        : undefined,
+      name: canonicalName,
+      sizeLabel: sizeParsed.sizeLabel,
+      brand,
+      categoryGroup,
+      subCategory,
+      defaultPack,
+      barcode,
+      supplierAliases: supAliases,
+      vendingAliases: vendAliases,
+      active,
+      notes,
+    });
+  }
+
+  const rows = [...dedupedMap.values()];
+  const warnings: string[] = [];
+  if (rows.length === 0) {
+    warnings.push('No valid product rows could be read from this file.');
+  } else if (rows.length > 500) {
+    warnings.push(
+      `This file contains ${rows.length} products and will be imported automatically in batches of 500.`,
+    );
+  }
+
+  return { rows, skippedRows, matchedColumns, warnings, sheetName };
+}
+
+function readExcelCellAsString(raw: ExcelJS.CellValue): string {
+  if (raw == null) return '';
+  if (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') {
+    return String(raw).trim();
+  }
+  if (raw instanceof Date) {
+    return raw.toISOString().slice(0, 10);
+  }
+  if (typeof raw === 'object') {
+    if ('result' in raw && raw.result !== undefined) {
+      return readExcelCellAsString(raw.result as ExcelJS.CellValue);
+    }
+    if ('richText' in raw && Array.isArray(raw.richText)) {
+      return raw.richText.map((part) => part.text || '').join('').trim();
+    }
+    if ('text' in raw && raw.text !== undefined) {
+      return typeof raw.text === 'string'
+        ? raw.text.trim()
+        : readExcelCellAsString(raw.text as ExcelJS.CellValue);
+    }
+  }
+  return String(raw).trim();
+}
+
+export async function parseCatalogSpreadsheetFile(
+  file: File,
+  existingProducts: CatalogProduct[],
+  reportPrefs: ReportVendingPrefs,
+): Promise<ExcelCatalogImportParseResult> {
+  const lower = file.name.toLowerCase();
+  if (/\.xls$/i.test(lower)) {
+    return {
+      rows: [],
+      skippedRows: 0,
+      matchedColumns: [],
+      warnings: [
+        'Legacy binary .xls files are not supported in browser. Open in Excel and Save As .xlsx or .csv, then import again.',
+      ],
+      sheetName: file.name,
+    };
+  }
+
+  if (/\.(csv|tsv|txt)$/i.test(lower)) {
+    const matrix = parseCatalogDelimitedText(await file.text());
+    return parseCatalogImportMatrix(matrix, existingProducts, reportPrefs, file.name);
+  }
+
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(await file.arrayBuffer());
+  const ws = wb.getWorksheet('Master Products') || wb.worksheets[0];
+  if (!ws) {
+    return {
+      rows: [],
+      skippedRows: 0,
+      matchedColumns: [],
+      warnings: ['No worksheet found inside this Excel workbook.'],
+      sheetName: file.name,
+    };
+  }
+
+  const matrix: string[][] = [];
+  ws.eachRow({ includeEmpty: false }, (row) => {
+    const arr: string[] = [];
+    const maxCol = row.cellCount;
+    for (let c = 1; c <= maxCol; c++) {
+      arr.push(readExcelCellAsString(row.getCell(c).value));
+    }
+    if (arr.some((cell) => cell !== '')) {
+      matrix.push(arr);
+    }
+  });
+
+  return parseCatalogImportMatrix(matrix, existingProducts, reportPrefs, ws.name);
+}
+
+export async function downloadCatalogTemplateXlsx(): Promise<string> {
+  const head: SheetCell[] = [
+    'Product Name',
+    'Size / Weight',
+    'Brand',
+    'Category Group',
+    'Sub-Category',
+    'Default Pack',
+    'Barcode',
+    'Status',
+    'Supplier Aliases',
+    'Vending Aliases',
+    'Notes',
+  ];
+
+  const sampleRows: SheetCell[][] = [
+    [
+      'Nescafe Original',
+      '240ml',
+      'Nestle',
+      'Drink',
+      'Coffee & Tea',
+      24,
+      '9556001234567',
+      'Active',
+      'NES ORI CAN 240ML, NESCAFE ORI 240ML',
+      'Nescafe Ori',
+      'Can drink',
+    ],
+    [
+      'Mamee Monster BBQ',
+      '25g',
+      'Mamee',
+      'Food & Snacks',
+      'Snacks & Chips (Jajan)',
+      8,
+      '9555022300123',
+      'Active',
+      'MAMEE MONSTER BBQ 8X25G',
+      'Mamee BBQ',
+      'Snack pack',
+    ],
+  ];
+
+  const guideHead: SheetCell[] = ['Category Group', 'Valid Sub-Category Name'];
+  const guideRows: SheetCell[][] = [];
+  REPORT_CATEGORY_GROUPS.forEach((grp) => {
+    ALL_SUBCATEGORIES_BY_GROUP[grp].forEach((sub) => {
+      guideRows.push([grp, sub]);
+    });
+  });
+
+  const specs: ExcelSheetSpec[] = [
+    {
+      name: 'Master Products',
+      rows: [head, ...sampleRows],
+      widths: [28, 15, 16, 16, 26, 13, 18, 11, 34, 34, 24],
+      fmts: { 5: '#,##0' },
+      wrap: [8, 9, 10],
+      freeze: 1,
+    },
+    {
+      name: 'Valid Categories',
+      rows: [guideHead, ...guideRows],
+      widths: [20, 32],
+      freeze: 1,
+    },
+  ];
+
+  const fn = 'Master-Product-Catalog-Template.xlsx';
+  triggerDownload(fn, await buildXlsx(specs));
+  return fn;
+}
+
 

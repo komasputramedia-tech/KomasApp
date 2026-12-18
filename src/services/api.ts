@@ -2,6 +2,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  FieldValue,
   getDoc,
   getDocs,
   limit,
@@ -16,6 +17,7 @@ import {
 } from 'firebase/firestore';
 import { signInWithPopup, signOut } from 'firebase/auth';
 import { auth, db, googleAuthProvider, handleFirestoreError, OperationType } from '../lib/firebase';
+import { stripUndefined } from '../lib/firestoreSanitize';
 import {
   getLocalAuthToken,
   isLocalMode,
@@ -141,24 +143,6 @@ function groupForSubCategory(subCategory: ProductSubCategory): ProductCategoryGr
   if (DRINK_SUBCATEGORY_SET.has(subCategory)) return 'Drink';
   if (FOOD_SUBCATEGORY_SET.has(subCategory)) return 'Food & Snacks';
   return 'Other';
-}
-
-function stripUndefined<T>(val: T): T {
-  if (val === null || val === undefined) return val;
-  if (val instanceof Date || val instanceof Timestamp) return val;
-  if (Array.isArray(val)) {
-    return val.map((item) => (item === undefined ? null : stripUndefined(item))) as unknown as T;
-  }
-  if (typeof val === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-      if (v !== undefined) {
-        out[k] = stripUndefined(v);
-      }
-    }
-    return out as T;
-  }
-  return val;
 }
 
 function toIsoString(val: unknown): string {
@@ -928,7 +912,7 @@ export async function fetchCatalogProducts(): Promise<CatalogProduct[]> {
   }
   const path = 'products';
   try {
-    const q = query(collection(db, path), limit(1000));
+    const q = query(collection(db, path), limit(5000));
     const snap = await getDocs(q);
     return snap.docs
       .map((d) => docToCatalogProduct(d.data()))
@@ -1737,37 +1721,54 @@ export async function syncVendingToCloud(
   }
 }
 
-async function allocateCounterId(field: 'nextProductId' | 'nextArchiveId', fallbackMin: number): Promise<number> {
+async function allocateCounterBlock(
+  field: 'nextProductId' | 'nextArchiveId',
+  count: number,
+  fallbackMin: number,
+): Promise<number> {
   const user = requireSignedInUser();
   const email = (user.email || user.uid).slice(0, 200);
   const counterRef = doc(db, 'settings', 'counters');
+  const safeCount = Math.max(1, Math.trunc(Number(count) || 1));
+  const safeFallback = Math.max(1, Math.trunc(Number(fallbackMin) || 1));
   try {
     return await runTransaction(db, async (tx) => {
       const snap = await tx.get(counterRef);
       const data = snap.exists() ? snap.data() : {};
-      const current = Number(data[field] || 0);
-      const nextId = Math.max(fallbackMin, current);
+      const currentRaw = Number(data[field] || 0);
+      const current = Number.isFinite(currentRaw) && currentRaw > 0 ? Math.trunc(currentRaw) : 0;
+      const startId = Math.max(safeFallback, current, 1);
+      const otherProdRaw = Number(data.nextProductId || 1);
+      const otherArchRaw = Number(data.nextArchiveId || 1);
       tx.set(
         counterRef,
         {
           nextProductId:
             field === 'nextProductId'
-              ? nextId + 1
-              : Number(data.nextProductId || 1),
+              ? startId + safeCount
+              : Number.isFinite(otherProdRaw) && otherProdRaw >= 1
+                ? Math.trunc(otherProdRaw)
+                : 1,
           nextArchiveId:
             field === 'nextArchiveId'
-              ? nextId + 1
-              : Number(data.nextArchiveId || 1),
+              ? startId + safeCount
+              : Number.isFinite(otherArchRaw) && otherArchRaw >= 1
+                ? Math.trunc(otherArchRaw)
+                : 1,
           updatedBy: email,
           updatedAt: serverTimestamp(),
         },
         { merge: true },
       );
-      return nextId;
+      return startId;
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, 'settings/counters');
   }
+}
+
+async function allocateCounterId(field: 'nextProductId' | 'nextArchiveId', fallbackMin: number): Promise<number> {
+  return allocateCounterBlock(field, 1, fallbackMin);
 }
 
 function collectDateBounds(
@@ -2314,90 +2315,358 @@ export async function bulkImportCatalogProducts(
     throw new Error('Provide between 1 and 500 verified products to register.');
   }
 
-  const existing = await fetchCatalogProducts();
+  let rawDocs: Array<{ docId: string; data: Record<string, unknown> }> = [];
+  try {
+    const snap = await getDocs(query(collection(db, 'products'), limit(5000)));
+    rawDocs = snap.docs.map((d) => ({ docId: d.id, data: d.data() }));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'products');
+  }
+
+  const ALLOWED_PRODUCT_DOC_KEYS = new Set([
+    'id',
+    'name',
+    'sizeLabel',
+    'brand',
+    'categoryGroup',
+    'subCategory',
+    'defaultPack',
+    'barcode',
+    'supplierAliases',
+    'vendingAliases',
+    'active',
+    'notes',
+    'updatedByUid',
+    'createdAt',
+    'updatedAt',
+  ]);
+  const isFirestoreTimestamp = (val: unknown): boolean =>
+    val instanceof Timestamp ||
+    (Boolean(val) &&
+      typeof val === 'object' &&
+      typeof (val as { toDate?: unknown }).toDate === 'function');
+
   const byKey = new Map<string, CatalogProduct>();
   const byBarcode = new Map<string, CatalogProduct>();
+  const docIdByProdId = new Map<number, string>();
+  const canUpdateInPlaceDocIds = new Set<string>();
+  const recreateDocIds = new Set<string>();
+  const usedIds = new Set<number>();
   let maxId = 0;
 
-  existing.forEach((p) => {
-    if (p.id > maxId) maxId = p.id;
+  rawDocs.forEach(({ docId, data }) => {
+    const p = docToCatalogProduct(data);
+    const docNum = Number(docId);
+    if (Number.isInteger(docNum) && docNum >= 1) {
+      usedIds.add(docNum);
+      if (docNum > maxId) maxId = docNum;
+    }
+    const rawIntId = Number.isFinite(p.id) ? Math.trunc(p.id) : 0;
+    const resolvedId =
+      rawIntId >= 1
+        ? rawIntId
+        : Number.isInteger(docNum) && docNum >= 1
+          ? docNum
+          : 0;
+    if (resolvedId < 1) return;
+
+    p.id = resolvedId;
+    usedIds.add(resolvedId);
+    if (resolvedId > maxId) maxId = resolvedId;
+    docIdByProdId.set(resolvedId, docId);
+
+    const hasValidSchemaForUpdate =
+      /^[a-zA-Z0-9_-]{1,128}$/.test(docId) &&
+      isFirestoreTimestamp(data.createdAt) &&
+      Object.keys(data).every((k) => ALLOWED_PRODUCT_DOC_KEYS.has(k));
+    if (hasValidSchemaForUpdate) {
+      canUpdateInPlaceDocIds.add(docId);
+    }
+
     byKey.set(`${normProdKey(p.name)}::${normProdKey(p.sizeLabel || 'Standard')}`, p);
     const bc = (p.barcode || '').replace(/\D/g, '');
     if (bc.length >= 6) byBarcode.set(bc, p);
   });
 
+  type PlannedWrite =
+    | { kind: 'update'; id: number; docId: string; data: Record<string, unknown> }
+    | { kind: 'create'; id: number; docId: string; data: Record<string, unknown> };
+
+  type PendingCreate = {
+    clean: Required<CatalogProductInput>;
+    key: string;
+    bc: string;
+  };
+
+  const plannedWrites: PlannedWrite[] = [];
+  const updatePlanByDocId = new Map<
+    string,
+    { kind: 'update' | 'create'; id: number; docId: string; data: Record<string, unknown> }
+  >();
+  const pendingCreates: PendingCreate[] = [];
+  const pendingByKey = new Map<string, PendingCreate>();
+  const pendingByBarcode = new Map<string, PendingCreate>();
   let createdCount = 0;
   let updatedCount = 0;
 
-  try {
-    for (const raw of items) {
-      const clean = sanitizeProductInput(raw);
-      if (!clean.name) continue;
-      const key = `${normProdKey(clean.name)}::${normProdKey(clean.sizeLabel || 'Standard')}`;
-      const bc = (clean.barcode || '').replace(/\D/g, '');
-      const match = byKey.get(key) || (bc.length >= 6 ? byBarcode.get(bc) : undefined);
+  for (const raw of items) {
+    const clean = sanitizeProductInput(raw);
+    if (!clean.name) continue;
+    const key = `${normProdKey(clean.name)}::${normProdKey(clean.sizeLabel || 'Standard')}`;
+    const bc = (clean.barcode || '').replace(/\D/g, '');
 
-      if (match) {
-        const nextSup = mergeAliasLists(match.supplierAliases, clean.supplierAliases || []).slice(0, 100);
-        const nextVend = mergeAliasLists(match.vendingAliases, clean.vendingAliases || []).slice(0, 100);
-        const patched: Required<CatalogProductInput> = {
-          name: match.name,
-          sizeLabel: match.sizeLabel,
-          brand: match.brand || clean.brand,
-          defaultPack: match.defaultPack ?? clean.defaultPack ?? null,
-          barcode: match.barcode || clean.barcode,
-          categoryGroup:
-            match.categoryGroup !== 'Other' ? match.categoryGroup : clean.categoryGroup,
-          subCategory:
-            match.subCategory !== 'Uncategorized' ? match.subCategory : clean.subCategory,
-          supplierAliases: nextSup,
-          vendingAliases: nextVend,
-          active: match.active,
-          notes: match.notes || clean.notes,
-        };
-        await updateDoc(
-          doc(db, 'products', String(match.id)),
-          stripUndefined({
-            id: match.id,
-            ...patched,
-            updatedByUid: user.uid,
-            updatedAt: serverTimestamp(),
-          }),
-        );
-        const updatedObj: CatalogProduct = {
-          ...match,
+    const existingMatch = byKey.get(key) || (bc.length >= 6 ? byBarcode.get(bc) : undefined);
+
+    if (existingMatch && existingMatch.id >= 1) {
+      const safeId = Math.trunc(existingMatch.id);
+      const targetDocId = docIdByProdId.get(safeId) || String(safeId);
+      const nextSup = mergeAliasLists(existingMatch.supplierAliases, clean.supplierAliases || []).slice(0, 100);
+      const nextVend = mergeAliasLists(existingMatch.vendingAliases, clean.vendingAliases || []).slice(0, 100);
+      const patched = sanitizeProductInput({
+        name: existingMatch.name.trim() || clean.name,
+        sizeLabel: existingMatch.sizeLabel,
+        brand: existingMatch.brand || clean.brand,
+        defaultPack: existingMatch.defaultPack ?? clean.defaultPack ?? null,
+        barcode: existingMatch.barcode || clean.barcode,
+        categoryGroup:
+          existingMatch.categoryGroup !== 'Other' ? existingMatch.categoryGroup : clean.categoryGroup,
+        subCategory:
+          existingMatch.subCategory !== 'Uncategorized' ? existingMatch.subCategory : clean.subCategory,
+        supplierAliases: nextSup,
+        vendingAliases: nextVend,
+        active: existingMatch.active,
+        notes: existingMatch.notes || clean.notes,
+      });
+      const alreadyQueued = updatePlanByDocId.has(targetDocId);
+      const inPlaceOk = canUpdateInPlaceDocIds.has(targetDocId);
+      if (!inPlaceOk) {
+        recreateDocIds.add(targetDocId);
+      }
+      updatePlanByDocId.set(targetDocId, {
+        kind: inPlaceOk ? 'update' : 'create',
+        id: safeId,
+        docId: targetDocId,
+        data: stripUndefined({
+          id: safeId,
           ...patched,
-          updatedAt: new Date().toISOString(),
-        };
-        byKey.set(key, updatedObj);
-        updatedCount += 1;
-      } else {
-        const newId = await allocateCounterId('nextProductId', maxId + 1);
-        maxId = Math.max(maxId, newId);
-        await setDoc(
-          doc(db, 'products', String(newId)),
-          stripUndefined({
-            id: newId,
-            ...clean,
-            updatedByUid: user.uid,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          }),
-        );
-        const nowIso = new Date().toISOString();
-        const createdObj: CatalogProduct = {
+          updatedByUid: user.uid,
+          ...(inPlaceOk ? {} : { createdAt: serverTimestamp() }),
+          updatedAt: serverTimestamp(),
+        }),
+      });
+      const updatedObj: CatalogProduct = {
+        ...existingMatch,
+        id: safeId,
+        ...patched,
+        updatedAt: new Date().toISOString(),
+      };
+      const existingKey = `${normProdKey(existingMatch.name)}::${normProdKey(existingMatch.sizeLabel || 'Standard')}`;
+      const existingBc = (existingMatch.barcode || '').replace(/\D/g, '');
+      byKey.set(existingKey, updatedObj);
+      byKey.set(key, updatedObj);
+      if (existingBc.length >= 6) byBarcode.set(existingBc, updatedObj);
+      if (bc.length >= 6 && !byBarcode.has(bc)) byBarcode.set(bc, updatedObj);
+      if (!alreadyQueued) updatedCount += 1;
+      continue;
+    }
+
+    const pendingMatch =
+      pendingByKey.get(key) || (bc.length >= 6 ? pendingByBarcode.get(bc) : undefined);
+
+    if (pendingMatch) {
+      pendingMatch.clean = sanitizeProductInput({
+        ...pendingMatch.clean,
+        brand: pendingMatch.clean.brand || clean.brand,
+        defaultPack: pendingMatch.clean.defaultPack ?? clean.defaultPack ?? null,
+        barcode: pendingMatch.clean.barcode || clean.barcode,
+        categoryGroup:
+          pendingMatch.clean.categoryGroup !== 'Other'
+            ? pendingMatch.clean.categoryGroup
+            : clean.categoryGroup,
+        subCategory:
+          pendingMatch.clean.subCategory !== 'Uncategorized'
+            ? pendingMatch.clean.subCategory
+            : clean.subCategory,
+        supplierAliases: mergeAliasLists(
+          pendingMatch.clean.supplierAliases,
+          clean.supplierAliases || [],
+        ).slice(0, 100),
+        vendingAliases: mergeAliasLists(
+          pendingMatch.clean.vendingAliases,
+          clean.vendingAliases || [],
+        ).slice(0, 100),
+        notes: pendingMatch.clean.notes || clean.notes,
+      });
+      if (!pendingMatch.bc && bc.length >= 6) {
+        pendingMatch.bc = bc;
+        pendingByBarcode.set(bc, pendingMatch);
+      }
+      continue;
+    }
+
+    const entry: PendingCreate = { clean, key, bc };
+    pendingCreates.push(entry);
+    pendingByKey.set(key, entry);
+    if (bc.length >= 6) pendingByBarcode.set(bc, entry);
+  }
+
+  for (const upd of updatePlanByDocId.values()) {
+    plannedWrites.push({
+      kind: upd.kind,
+      id: upd.id,
+      docId: upd.docId,
+      data: upd.data,
+    });
+  }
+
+  if (pendingCreates.length > 0) {
+    let nextId = await allocateCounterBlock(
+      'nextProductId',
+      pendingCreates.length,
+      maxId + 1,
+    );
+    for (const item of pendingCreates) {
+      while (usedIds.has(nextId)) {
+        nextId += 1;
+      }
+      const newId = nextId;
+      nextId += 1;
+      usedIds.add(newId);
+      plannedWrites.push({
+        kind: 'create',
+        id: newId,
+        docId: String(newId),
+        data: stripUndefined({
           id: newId,
-          ...clean,
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        };
-        byKey.set(key, createdObj);
-        if (bc.length >= 6) byBarcode.set(bc, createdObj);
-        createdCount += 1;
+          ...item.clean,
+          updatedByUid: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      });
+      createdCount += 1;
+    }
+  }
+
+  if (recreateDocIds.size > 0) {
+    try {
+      const delIds = [...recreateDocIds];
+      for (let i = 0; i < delIds.length; i += 400) {
+        const delBatch = writeBatch(db);
+        delIds.slice(i, i + 400).forEach((docId) => {
+          delBatch.delete(doc(db, 'products', docId));
+        });
+        await delBatch.commit();
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, 'products');
+    }
+  }
+
+  const commitChunkOrPinpoint = async (chunk: PlannedWrite[]): Promise<void> => {
+    if (chunk.length === 0) return;
+    const batch = writeBatch(db);
+    for (const op of chunk) {
+      const ref = doc(db, 'products', op.docId);
+      if (op.kind === 'update') {
+        batch.update(ref, op.data);
+      } else {
+        batch.set(ref, op.data);
       }
     }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, 'products');
+    try {
+      await batch.commit();
+    } catch (err) {
+      if (chunk.length === 1) {
+        const single = chunk[0];
+        const ref = doc(db, 'products', single.docId);
+        if (single.kind === 'update') {
+          try {
+            await deleteDoc(ref);
+            await setDoc(
+              ref,
+              stripUndefined({
+                ...single.data,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              }),
+            );
+            return;
+          } catch (recoveryErr) {
+            handleFirestoreError(
+              recoveryErr,
+              OperationType.UPDATE,
+              `products/${single.docId}`,
+            );
+          }
+        }
+        if (single.kind === 'create') {
+          try {
+            const existingSnap = await getDoc(ref);
+            if (existingSnap.exists()) {
+              const exData = existingSnap.data() || {};
+              const hasValidSchema =
+                isFirestoreTimestamp(exData.createdAt) &&
+                Object.keys(exData).every((k) => ALLOWED_PRODUCT_DOC_KEYS.has(k));
+              if (hasValidSchema) {
+                const updatePayload = { ...single.data };
+                delete updatePayload.createdAt;
+                await updateDoc(ref, {
+                  ...updatePayload,
+                  updatedAt: serverTimestamp(),
+                });
+                return;
+              }
+              await deleteDoc(ref);
+              await setDoc(ref, {
+                ...single.data,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+              return;
+            }
+          } catch (recoveryErr) {
+            const baseMsg = err instanceof Error ? err.message : String(err);
+            const recMsg = recoveryErr instanceof Error ? recoveryErr.message : String(recoveryErr);
+            handleFirestoreError(
+              new Error(`${baseMsg} [create-recovery failed: ${recMsg}]`),
+              OperationType.CREATE,
+              `products/${single.docId}`,
+            );
+          }
+        }
+        const diag = {
+          idType: typeof single.data.id,
+          idVal: single.data.id,
+          nameLen: typeof single.data.name === 'string' ? single.data.name.length : -1,
+          sizeLen: typeof single.data.sizeLabel === 'string' ? single.data.sizeLabel.length : -1,
+          categoryGroup: single.data.categoryGroup,
+          subCategory: single.data.subCategory,
+          defaultPack: single.data.defaultPack,
+          supCount: Array.isArray(single.data.supplierAliases)
+            ? single.data.supplierAliases.length
+            : -1,
+          vendCount: Array.isArray(single.data.vendingAliases)
+            ? single.data.vendingAliases.length
+            : -1,
+          hasCreatedAtFv: single.data.createdAt instanceof FieldValue,
+          hasUpdatedAtFv: single.data.updatedAt instanceof FieldValue,
+        };
+        const baseErrMsg = err instanceof Error ? err.message : String(err);
+        handleFirestoreError(
+          new Error(`${baseErrMsg} [diag: ${JSON.stringify(diag)}]`),
+          single.kind === 'create' ? OperationType.CREATE : OperationType.UPDATE,
+          `products/${single.docId}`,
+        );
+      }
+      const mid = Math.floor(chunk.length / 2);
+      await commitChunkOrPinpoint(chunk.slice(0, mid));
+      await commitChunkOrPinpoint(chunk.slice(mid));
+    }
+  };
+
+  for (let i = 0; i < plannedWrites.length; i += 400) {
+    await commitChunkOrPinpoint(plannedWrites.slice(i, i + 400));
   }
 
   const products = await fetchCatalogProducts();
@@ -2432,12 +2701,26 @@ export async function mergeCatalogProducts(
     throw new Error('Select at least one duplicate product to merge.');
   }
 
-  const allProducts = await fetchCatalogProducts();
+  let allProducts: CatalogProduct[] = [];
+  const docIdByProdId = new Map<number, string>();
+  try {
+    const prodSnap = await getDocs(query(collection(db, 'products'), limit(5000)));
+    allProducts = prodSnap.docs.map((d) => {
+      const p = docToCatalogProduct(d.data());
+      if (Number.isFinite(p.id) && p.id >= 1) {
+        docIdByProdId.set(Math.trunc(p.id), d.id);
+      }
+      return p;
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'products');
+  }
   const target = allProducts.find((p) => p.id === targetId);
   if (!target) throw new Error('Target product not found.');
   const sources = allProducts.filter((p) => cleanSourceIds.includes(p.id));
   if (!sources.length) throw new Error('Selected duplicate products were not found.');
   const removedIdSet = new Set(sources.map((s) => s.id));
+  const targetDocId = docIdByProdId.get(targetId) || String(targetId);
 
   let mergedSupplierAliases = [...target.supplierAliases];
   let mergedVendingAliases = [...target.vendingAliases];
@@ -2461,22 +2744,26 @@ export async function mergeCatalogProducts(
 
   let updatedReceiptsCount = 0;
 
+  const sanitizedTarget = sanitizeProductInput({
+    name: target.name.trim() || sources.find((s) => s.name.trim())?.name.trim() || 'Product',
+    sizeLabel: target.sizeLabel,
+    brand: mergedBrand,
+    categoryGroup: target.categoryGroup,
+    subCategory: target.subCategory,
+    defaultPack: mergedPack,
+    barcode: mergedBarcode,
+    supplierAliases: mergedSupplierAliases,
+    vendingAliases: mergedVendingAliases,
+    active: target.active,
+    notes: mergedNotes,
+  });
+
   try {
     await updateDoc(
-      doc(db, 'products', String(targetId)),
+      doc(db, 'products', targetDocId),
       stripUndefined({
         id: targetId,
-        name: target.name,
-        sizeLabel: target.sizeLabel,
-        brand: mergedBrand,
-        categoryGroup: target.categoryGroup,
-        subCategory: target.subCategory,
-        defaultPack: mergedPack,
-        barcode: mergedBarcode,
-        supplierAliases: mergedSupplierAliases,
-        vendingAliases: mergedVendingAliases,
-        active: target.active,
-        notes: mergedNotes,
+        ...sanitizedTarget,
         updatedByUid: user.uid,
         updatedAt: serverTimestamp(),
       }),
@@ -2537,10 +2824,14 @@ export async function mergeCatalogProducts(
     }
 
     for (const sid of removedIdSet) {
-      await deleteDoc(doc(db, 'products', String(sid)));
+      const srcDocId = docIdByProdId.get(sid) || String(sid);
+      await deleteDoc(doc(db, 'products', srcDocId));
     }
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, 'products');
+    if (err instanceof Error && err.message.startsWith('{"error":')) {
+      throw err;
+    }
+    handleFirestoreError(err, OperationType.WRITE, `products/${targetDocId}`);
   }
 
   const updatedTarget: CatalogProduct = {
@@ -2760,8 +3051,15 @@ export async function pushLocalWorkspaceToCloud(
     if (!hasCloudPerm('act.manageProducts')) {
       skippedSections.push('Product Catalog (requires Cloud manageProducts permission)');
     } else {
-      const cloudSnap = await getDocs(query(collection(db, 'products'), limit(1000)));
-      const existingProducts = cloudSnap.docs.map((d) => docToCatalogProduct(d.data()));
+      const cloudSnap = await getDocs(query(collection(db, 'products'), limit(5000)));
+      const cloudDocIdByProdId = new Map<number, string>();
+      const existingProducts = cloudSnap.docs.map((d) => {
+        const p = docToCatalogProduct(d.data());
+        if (Number.isFinite(p.id) && p.id >= 1) {
+          cloudDocIdByProdId.set(Math.trunc(p.id), d.id);
+        }
+        return p;
+      });
       const byKey = new Map<string, CatalogProduct>();
       const byBarcode = new Map<string, CatalogProduct>();
       let maxProdId = 0;
@@ -2786,9 +3084,10 @@ export async function pushLocalWorkspaceToCloud(
           if (id > maxProdId) maxProdId = id;
           if (rawP.id !== id) productIdRemap.set(rawP.id, id);
 
+          const existingDocId = cloudDocIdByProdId.get(id) || String(id);
           if (existingIdSet.has(id)) {
             await updateDoc(
-              doc(db, 'products', String(id)),
+              doc(db, 'products', existingDocId),
               stripUndefined({
                 id,
                 ...clean,
@@ -2812,7 +3111,8 @@ export async function pushLocalWorkspaceToCloud(
         }
         for (const p of existingProducts) {
           if (!desiredIds.has(p.id)) {
-            await deleteDoc(doc(db, 'products', String(p.id)));
+            const delDocId = cloudDocIdByProdId.get(p.id) || String(p.id);
+            await deleteDoc(doc(db, 'products', delDocId));
           }
         }
       } else {
@@ -2833,11 +3133,12 @@ export async function pushLocalWorkspaceToCloud(
               (!match.barcode && Boolean(clean.barcode)) ||
               (match.defaultPack == null && clean.defaultPack != null);
             if (changed) {
+              const matchDocId = cloudDocIdByProdId.get(match.id) || String(match.id);
               await updateDoc(
-                doc(db, 'products', String(match.id)),
+                doc(db, 'products', matchDocId),
                 stripUndefined({
                   id: match.id,
-                  name: match.name,
+                  name: match.name.trim() || clean.name,
                   sizeLabel: match.sizeLabel,
                   brand: match.brand || clean.brand,
                   categoryGroup:
