@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
-import { Lock, LogOut, Moon, Sun } from 'lucide-react';
+import { AlertCircle, Lock, LogOut, Moon, Sun, X } from 'lucide-react';
 import { TopBar } from './components/TopBar';
 import { HomeDirectoryPage } from './components/HomeDirectoryPage';
 import { HallGalleryPage } from './components/HallGalleryPage';
@@ -205,7 +205,7 @@ export default function App() {
     let cancelled = false;
     void refreshDirectoryCards(isLocalHost);
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
-      if (!fbUser || !fbUser.emailVerified) {
+      if (!fbUser) {
         if (!cancelled) {
           setAuthUserInfo(null);
           void refreshDirectoryCards(isLocalHost);
@@ -213,8 +213,35 @@ export default function App() {
         return;
       }
 
-      let firestoreRole: string | null = null;
-      let firestoreActive: boolean | null = null;
+      if (!fbUser.emailVerified) {
+        if (!cancelled) {
+          setAuthUserInfo(null);
+          setAuthActionError(
+            'Your Google account email is not verified. Please sign in with a verified Google account.',
+          );
+          void refreshDirectoryCards(isLocalHost);
+        }
+        return;
+      }
+
+      const bootstrapMatch = isSuperAdminIdentity({
+        emailVerified: true,
+        email: fbUser.email,
+      });
+
+      if (!cancelled) {
+        setAuthActionError(null);
+        setAuthUserInfo({
+          uid: fbUser.uid,
+          email: fbUser.email,
+          emailVerified: true,
+          firestoreRole: bootstrapMatch ? 'superadmin' : null,
+          firestoreActive: true,
+        });
+      }
+
+      let firestoreRole: string | null = bootstrapMatch ? 'superadmin' : null;
+      let firestoreActive: boolean | null = true;
       try {
         const synced = await syncSignedInGoogleUser({
           uid: fbUser.uid,
@@ -224,8 +251,15 @@ export default function App() {
         });
         firestoreRole = synced.firestoreRole;
         firestoreActive = synced.firestoreActive;
-      } catch {
-        // Fallback to bootstrap email check if offline
+        if (!cancelled && synced.firestoreActive === false) {
+          setAuthActionError(
+            'This Google account has been rejected or disabled by an administrator.',
+          );
+        }
+      } catch (err) {
+        if (!cancelled && !bootstrapMatch) {
+          setAuthActionError(formatAuthErrorMessage(err));
+        }
       }
 
       if (cancelled) return;
@@ -644,6 +678,28 @@ export default function App() {
             />
           ))}
       </main>
+
+      {authActionError && activePage !== 'settings' && (
+        <div
+          role="alert"
+          className="max-w-[1440px] w-full mx-auto px-4 sm:px-8 pb-3"
+        >
+          <div className="rounded-xl border border-rose-500/35 bg-rose-50 dark:bg-rose-950/35 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-200 flex items-center justify-between gap-3 shadow-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0 text-rose-500" />
+              <span className="break-words [overflow-wrap:anywhere]">{authActionError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAuthActionError(null)}
+              aria-label="Dismiss sign-in notice"
+              className="p-1 rounded-md hover:bg-rose-500/15 shrink-0 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Branded Footer with Copyright, Quick Links & Theme Control */}
       <footer className="border-t border-emerald-900/10 dark:border-emerald-500/20 bg-white/90 dark:bg-[#060E17]/95 backdrop-blur-sm">

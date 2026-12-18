@@ -30,3 +30,10 @@ test('passes through plain error messages and falls back when empty', () => {
   assert.equal(formatAuthErrorMessage(null), 'Unable to sign in to workspace.');
   assert.equal(formatAuthErrorMessage('   '), 'Unable to sign in to workspace.');
 });
+
+test('translates Firebase Auth popup and domain error codes into actionable guidance', () => {
+  assert.ok(formatAuthErrorMessage({ code: 'auth/popup-blocked' }).includes('pop-up was blocked'));
+  assert.ok(formatAuthErrorMessage({ code: 'auth/popup-closed-by-user' }).includes('pop-up closed'));
+  assert.ok(formatAuthErrorMessage({ code: 'auth/unauthorized-domain' }).includes('Authorized domains'));
+  assert.ok(formatAuthErrorMessage({ code: 'auth/network-request-failed' }).includes('internet connection'));
+});

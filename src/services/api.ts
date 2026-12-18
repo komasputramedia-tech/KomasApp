@@ -18,6 +18,7 @@ import {
 import { signInWithPopup, signOut } from 'firebase/auth';
 import { auth, db, googleAuthProvider, handleFirestoreError, OperationType } from '../lib/firebase';
 import { stripUndefined } from '../lib/firestoreSanitize';
+import { syncSignedInGoogleUser } from './googleUsersService';
 import {
   getLocalAuthToken,
   isLocalMode,
@@ -735,70 +736,24 @@ let currentActorRoleLabel = ROLE_LABELS.guest;
 
 async function ensureCurrentUserProfile(): Promise<UserAccount> {
   const fbUser = requireSignedInUser();
-  const userPath = `users/${fbUser.uid}`;
-  const userRef = doc(db, 'users', fbUser.uid);
-
-  let snap;
-  try {
-    snap = await getDoc(userRef);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, userPath);
+  if (!fbUser.emailVerified) {
+    throw new Error('Your Google account email is not verified. Please sign in with a verified Google account.');
   }
-
-  const email = (fbUser.email || `${fbUser.uid}@user.local`).slice(0, 200);
-  const cleanName = (fbUser.displayName || email.split('@')[0] || 'Workspace User').slice(0, 160);
-
-  if (snap.exists()) {
-    const data = snap.data();
-    if (data.active === false) {
-      throw new Error('This account has been disabled by an administrator.');
-    }
-    try {
-      await updateDoc(userRef, {
-        email,
-        name: String(data.name || cleanName).slice(0, 160),
-        lastLogin: serverTimestamp(),
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, userPath);
-    }
-    const account = docToUserAccount({
-      ...data,
-      email,
-      lastLogin: new Date().toISOString(),
-    });
-    currentActorRoleLabel = ROLE_LABELS[account.role] || account.role;
-    return account;
+  const synced = await syncSignedInGoogleUser({
+    uid: fbUser.uid,
+    email: fbUser.email,
+    displayName: fbUser.displayName,
+    emailVerified: fbUser.emailVerified,
+  });
+  const account = synced.account;
+  if (!account) {
+    throw new Error('Unable to load your workspace user profile.');
   }
-
-  const assignedRole: RoleId =
-    fbUser.email === BOOTSTRAP_ADMIN_EMAIL && fbUser.emailVerified ? 'superadmin' : 'guest';
-
-  try {
-    await setDoc(userRef, {
-      uid: fbUser.uid,
-      email,
-      name: cleanName,
-      role: assignedRole,
-      active: true,
-      lastLogin: serverTimestamp(),
-      createdAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, userPath);
+  if (account.active === false) {
+    throw new Error('This Google account has been rejected or disabled by an administrator.');
   }
-
-  const nowIso = new Date().toISOString();
-  currentActorRoleLabel = ROLE_LABELS[assignedRole] || assignedRole;
-  return {
-    id: fbUser.uid,
-    username: email,
-    name: cleanName,
-    role: assignedRole,
-    active: true,
-    lastLogin: nowIso,
-    createdAt: nowIso,
-  };
+  currentActorRoleLabel = ROLE_LABELS[account.role] || account.role;
+  return account;
 }
 
 async function safeGetSettingDoc(id: string): Promise<Record<string, unknown> | null> {

@@ -33,7 +33,9 @@ service cloud.firestore {
     }
 
     function isBootstrapAdmin() {
-      return isEmailVerified() && request.auth.token.email == 'komasputramedia@gmail.com';
+      return isEmailVerified()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'komasputramedia@gmail.com';
     }
 
     function hasUserDoc() {
@@ -176,7 +178,10 @@ service cloud.firestore {
         && data.uid == request.auth.uid
         && data.email is string
         && data.email.size() <= 200
-        && (request.auth.token.email == null || data.email == request.auth.token.email)
+        && (
+          request.auth.token.email == null
+          || (request.auth.token.email is string && data.email.lower() == request.auth.token.email.lower())
+        )
         && data.name is string
         && data.name.size() <= 160
         && isValidRole(data.role)
@@ -431,13 +436,29 @@ service cloud.firestore {
             isOwner(userId)
             && incoming().diff(existing()).affectedKeys().hasOnly(['lastLogin', 'name', 'email'])
             && incoming().lastLogin == request.time
-            && (request.auth.token.email == null || incoming().email == request.auth.token.email)
+            && (
+              request.auth.token.email == null
+              || (request.auth.token.email is string && incoming().email.lower() == request.auth.token.email.lower())
+            )
+          )
+          // Bootstrap Super Admin self-repair (restores superadmin/active if doc drifted)
+          || (
+            isOwner(userId)
+            && isBootstrapAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['lastLogin', 'name', 'email', 'role', 'active'])
+            && incoming().role == 'superadmin'
+            && incoming().active == true
+            && incoming().lastLogin == request.time
+            && (
+              request.auth.token.email == null
+              || (request.auth.token.email is string && incoming().email.lower() == request.auth.token.email.lower())
+            )
           )
           // Admin / Super Admin role and approval management
           || (
             canManageUsers()
             && !isOwner(userId)
-            && existing().email != 'komasputramedia@gmail.com'
+            && !(existing().email is string && existing().email.lower() == 'komasputramedia@gmail.com')
             && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'active', 'name'])
             && (
               isSuperAdmin()
@@ -451,7 +472,7 @@ service cloud.firestore {
       allow delete: if canManageUsers()
         && isValidId(userId)
         && !isOwner(userId)
-        && existing().email != 'komasputramedia@gmail.com'
+        && !(existing().email is string && existing().email.lower() == 'komasputramedia@gmail.com')
         && (
           isSuperAdmin()
           || !(existing().role in ['superadmin', 'admin'])

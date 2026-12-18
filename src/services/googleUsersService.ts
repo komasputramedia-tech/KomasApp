@@ -65,18 +65,39 @@ function mapDocToUserAccount(data: Record<string, unknown>, docId: string): User
   };
 }
 
-export async function syncSignedInGoogleUser(fbUser: {
+export interface SyncedGoogleUserResult {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  firestoreRole: RoleId | null;
+  firestoreActive: boolean | null;
+  account: UserAccount | null;
+}
+
+const inFlightUserSync = new Map<string, Promise<SyncedGoogleUserResult>>();
+
+export function syncSignedInGoogleUser(fbUser: {
   uid: string;
   email: string | null;
   displayName: string | null;
   emailVerified: boolean;
-}): Promise<{
+}): Promise<SyncedGoogleUserResult> {
+  const existing = inFlightUserSync.get(fbUser.uid);
+  if (existing) return existing;
+
+  const task = syncSignedInGoogleUserImpl(fbUser).finally(() => {
+    inFlightUserSync.delete(fbUser.uid);
+  });
+  inFlightUserSync.set(fbUser.uid, task);
+  return task;
+}
+
+async function syncSignedInGoogleUserImpl(fbUser: {
   uid: string;
-  email: string;
+  email: string | null;
+  displayName: string | null;
   emailVerified: boolean;
-  firestoreRole: string | null;
-  firestoreActive: boolean | null;
-}> {
+}): Promise<SyncedGoogleUserResult> {
   if (!fbUser.emailVerified) {
     return {
       uid: fbUser.uid,
@@ -84,6 +105,7 @@ export async function syncSignedInGoogleUser(fbUser: {
       emailVerified: false,
       firestoreRole: null,
       firestoreActive: null,
+      account: null,
     };
   }
 
@@ -93,26 +115,40 @@ export async function syncSignedInGoogleUser(fbUser: {
   const cleanName = (fbUser.displayName || email.split('@')[0] || 'Google User').slice(0, 160);
   const isBootstrap = isBootstrapSuperAdminEmail(fbUser.email);
 
-  const snap = await getDoc(userRef);
+  let snap;
+  try {
+    snap = await getDoc(userRef);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, userPath);
+  }
+
   if (snap.exists()) {
     const data = snap.data() as Record<string, unknown>;
-    const firestoreRole = isBootstrap
+    const firestoreRole: RoleId = isBootstrap
       ? 'superadmin'
       : typeof data.role === 'string'
-        ? data.role
+        ? (data.role as RoleId)
         : 'guest';
     const firestoreActive = isBootstrap
       ? true
       : typeof data.active === 'boolean'
         ? data.active
         : true;
+    const resolvedName = String(data.name || cleanName).slice(0, 160);
+    const createdAtIso = toIsoString(data.createdAt);
+    const nowIso = new Date().toISOString();
 
     try {
-      await updateDoc(userRef, {
+      const updatePayload: Record<string, unknown> = {
         email,
-        name: String(data.name || cleanName).slice(0, 160),
+        name: resolvedName,
         lastLogin: serverTimestamp(),
-      });
+      };
+      if (isBootstrap && (data.role !== 'superadmin' || data.active !== true)) {
+        updatePayload.role = 'superadmin';
+        updatePayload.active = true;
+      }
+      await updateDoc(userRef, updatePayload);
     } catch {
       // Non-fatal login timestamp update
     }
@@ -123,6 +159,15 @@ export async function syncSignedInGoogleUser(fbUser: {
       emailVerified: true,
       firestoreRole,
       firestoreActive,
+      account: {
+        id: fbUser.uid,
+        username: email,
+        name: resolvedName,
+        role: firestoreRole,
+        active: firestoreActive,
+        lastLogin: nowIso,
+        createdAt: createdAtIso,
+      },
     };
   }
 
@@ -138,15 +183,53 @@ export async function syncSignedInGoogleUser(fbUser: {
       createdAt: serverTimestamp(),
     });
   } catch (err) {
+    // Handle edge race where another client/tab created the doc right before setDoc
+    try {
+      const retrySnap = await getDoc(userRef);
+      if (retrySnap.exists()) {
+        const retryData = retrySnap.data() as Record<string, unknown>;
+        const retryRole: RoleId = isBootstrap
+          ? 'superadmin'
+          : typeof retryData.role === 'string'
+            ? (retryData.role as RoleId)
+            : 'guest';
+        const retryActive = isBootstrap ? true : retryData.active !== false;
+        const retryAccount = mapDocToUserAccount(retryData, retrySnap.id);
+        return {
+          uid: fbUser.uid,
+          email,
+          emailVerified: true,
+          firestoreRole: retryRole,
+          firestoreActive: retryActive,
+          account: {
+            ...retryAccount,
+            role: retryRole,
+            active: retryActive,
+          },
+        };
+      }
+    } catch {
+      // Fall through to original Firestore error
+    }
     handleFirestoreError(err, OperationType.CREATE, userPath);
   }
 
+  const nowIso = new Date().toISOString();
   return {
     uid: fbUser.uid,
     email,
     emailVerified: true,
     firestoreRole: assignedRole,
     firestoreActive: true,
+    account: {
+      id: fbUser.uid,
+      username: email,
+      name: cleanName,
+      role: assignedRole,
+      active: true,
+      lastLogin: nowIso,
+      createdAt: nowIso,
+    },
   };
 }
 

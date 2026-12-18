@@ -133,6 +133,7 @@ export function OperationsWorkspace({
   const [localInitialized, setLocalInitialized] = useState(false);
   const [localDbPath, setLocalDbPath] = useState('data/workspace.db');
   const [authError, setAuthError] = useState<string | null>(null);
+  const [signedInCloudEmail, setSignedInCloudEmail] = useState<string | null>(null);
   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
   const [users, setUsers] = useState<UserAccount[]>([]);
   const [rbac, setRbac] = useState<RbacMatrix>(() => structuredClone(DEFAULT_RBAC));
@@ -404,12 +405,44 @@ export function OperationsWorkspace({
     };
   }, []);
 
+  const loadCloudWorkspace = useCallback(
+    async (
+      fbUser: { email: string | null; emailVerified: boolean },
+      isActiveCheck?: () => boolean,
+    ) => {
+      setSignedInCloudEmail(fbUser.email || null);
+      if (!fbUser.emailVerified) {
+        setAuthError(
+          'Your Google account email is not verified. Please sign in with a verified Google account.',
+        );
+        cloudHydratedRef.current = false;
+        setSession(null);
+        setReady(true);
+        return;
+      }
+
+      try {
+        const boot = await fetchWorkspaceBootstrap();
+        await applyBootstrap(boot, isActiveCheck);
+      } catch (err: unknown) {
+        if (isActiveCheck && !isActiveCheck()) return;
+        const message = formatAuthErrorMessage(err);
+        setAuthError(message);
+        cloudHydratedRef.current = false;
+        setSession(null);
+        setReady(true);
+      }
+    },
+    [applyBootstrap],
+  );
+
   // Subscribe to Firebase Auth OR initialize Local SQLite auth gate
   useEffect(() => {
     if (!runtimeLoaded) return;
     let active = true;
 
     if (backendMode === 'local') {
+      setSignedInCloudEmail(null);
       setOnLocalUnauthorized(() => {
         resetWorkspaceClientState();
         setAuthError('Your local session expired. Please sign in again.');
@@ -439,24 +472,14 @@ export function OperationsWorkspace({
       if (!active) return;
 
       if (!fbUser) {
+        setSignedInCloudEmail(null);
         resetWorkspaceClientState();
         await hydratePublicAppearance(() => active);
         if (active) setReady(true);
         return;
       }
 
-      try {
-        const boot = await fetchWorkspaceBootstrap();
-        await applyBootstrap(boot, () => active);
-      } catch (err: unknown) {
-        if (!active) return;
-        const message = formatAuthErrorMessage(err);
-        setAuthError(message);
-        cloudHydratedRef.current = false;
-        setSession(null);
-        await signOut(auth).catch(() => {});
-        setReady(true);
-      }
+      await loadCloudWorkspace(fbUser, () => active);
     });
 
     return () => {
@@ -468,7 +491,7 @@ export function OperationsWorkspace({
     backendMode,
     resetWorkspaceClientState,
     hydratePublicAppearance,
-    applyBootstrap,
+    loadCloudWorkspace,
   ]);
 
   // Theme application & system listener (restores Studio theme cleanly on unmount)
@@ -749,18 +772,25 @@ export function OperationsWorkspace({
       await signInWithPopup(auth, googleAuthProvider);
       return null;
     } catch (err: unknown) {
-      const e = err as { code?: string; message?: string };
-      if (
-        e?.code === 'auth/popup-closed-by-user' ||
-        e?.code === 'auth/cancelled-popup-request'
-      ) {
-        return null;
-      }
-      if (e?.code === 'auth/popup-blocked') {
-        return 'Pop-up was blocked by your browser. Allow pop-ups and try again.';
-      }
-      return e?.message || 'Google sign-in failed.';
+      return formatAuthErrorMessage(err);
     }
+  };
+
+  const handleRetryCloudLogin = async () => {
+    const fbUser = auth.currentUser;
+    if (!fbUser) {
+      const err = await handleGoogleLogin();
+      if (err) setAuthError(err);
+      return;
+    }
+    setAuthError(null);
+    setReady(false);
+    await loadCloudWorkspace(fbUser);
+  };
+
+  const handleCloudSignOut = async () => {
+    setAuthError(null);
+    await signOut(auth).catch(() => {});
   };
 
   const handleSwitchBackendMode = (nextMode: BackendMode) => {
@@ -1202,6 +1232,7 @@ export function OperationsWorkspace({
           logoSrc={logoSrc}
           envLabel={config.envLabel}
           authError={authError}
+          signedInCloudEmail={signedInCloudEmail}
           backendMode={backendMode}
           standaloneForced={standaloneForced}
           localInitialized={localInitialized}
@@ -1210,6 +1241,8 @@ export function OperationsWorkspace({
           onToggleAccentTheme={toggleAccentTheme}
           onSwitchBackendMode={handleSwitchBackendMode}
           onGoogleLogin={handleGoogleLogin}
+          onRetryCloudLogin={handleRetryCloudLogin}
+          onCloudSignOut={handleCloudSignOut}
           onLocalSetupAdmin={handleLocalSetupAdmin}
           onLocalLogin={handleLocalLogin}
           onLocalRegister={handleLocalRegister}

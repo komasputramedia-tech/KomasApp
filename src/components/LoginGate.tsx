@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowLeft, Database, Laptop, Lock, Moon, ShieldCheck, Sun, UserPlus } from 'lucide-react';
+import { ArrowLeft, Database, Laptop, Lock, LogOut, Moon, RefreshCw, ShieldCheck, Sun, UserPlus } from 'lucide-react';
 import type { AccentTheme, ThemeMode } from '../types/app';
 import type { BackendMode } from '../services/runtimeMode';
 
@@ -11,6 +11,7 @@ interface LoginGateProps {
   logoSrc: string;
   envLabel: string;
   authError: string | null;
+  signedInCloudEmail?: string | null;
   backendMode: BackendMode;
   standaloneForced: boolean;
   localInitialized: boolean;
@@ -19,6 +20,8 @@ interface LoginGateProps {
   onToggleAccentTheme: () => void;
   onSwitchBackendMode: (mode: BackendMode) => void;
   onGoogleLogin: () => Promise<string | null>;
+  onRetryCloudLogin?: () => Promise<void> | void;
+  onCloudSignOut?: () => Promise<void> | void;
   onLocalSetupAdmin: (input: {
     username: string;
     name: string;
@@ -41,6 +44,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
   logoSrc,
   envLabel,
   authError,
+  signedInCloudEmail,
   backendMode,
   standaloneForced,
   localInitialized,
@@ -49,6 +53,8 @@ export const LoginGate: React.FC<LoginGateProps> = ({
   onToggleAccentTheme,
   onSwitchBackendMode,
   onGoogleLogin,
+  onRetryCloudLogin,
+  onCloudSignOut,
   onLocalSetupAdmin,
   onLocalLogin,
   onLocalRegister,
@@ -460,6 +466,42 @@ export const LoginGate: React.FC<LoginGateProps> = ({
                 Sign in with your Google account to access your team workspace.
               </p>
 
+              {signedInCloudEmail && (
+                <div className="mb-4 p-3.5 rounded-xl border border-[var(--line)] bg-[var(--field)] space-y-2.5">
+                  <div className="text-xs text-[var(--ink)]">
+                    Signed in with Google as{' '}
+                    <strong className="font-mono break-all">{signedInCloudEmail}</strong>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {onRetryCloudLogin && (
+                      <button
+                        type="button"
+                        onClick={() => void onRetryCloudLogin()}
+                        disabled={submitting}
+                        className="px-3 py-1.5 rounded-lg oh-btn-primary text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Retry Workspace Load</span>
+                      </button>
+                    )}
+                    {onCloudSignOut && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLocalError(null);
+                          void onCloudSignOut();
+                        }}
+                        disabled={submitting}
+                        className="px-3 py-1.5 rounded-lg border border-[var(--line)] bg-[var(--panel)] text-[var(--ink)] hover:border-[var(--bad)] hover:text-[var(--bad)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                      >
+                        <LogOut className="w-3.5 h-3.5" />
+                        <span>Sign Out</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {error && (
                 <div
                   role="alert"
@@ -493,7 +535,13 @@ export const LoginGate: React.FC<LoginGateProps> = ({
                     d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
                   />
                 </svg>
-                <span>{submitting ? 'Signing in with Google…' : 'Continue with Google'}</span>
+                <span>
+                  {submitting
+                    ? 'Signing in with Google…'
+                    : signedInCloudEmail
+                      ? 'Switch Google Account'
+                      : 'Continue with Google'}
+                </span>
               </button>
 
               <div className="mt-6 rounded-xl border border-dashed border-[var(--line)] bg-[var(--field)] p-4 space-y-2">
