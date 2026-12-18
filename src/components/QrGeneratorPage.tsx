@@ -35,6 +35,12 @@ import {
   renderQrToCanvasAndSvg,
   resolveQrCaptionText,
 } from '../utils/qrRenderer';
+import {
+  extractDynamicSlug,
+  findSavedPublicOriginalUrl,
+  isLikelyShortUrl,
+} from '../utils/shortUrlLogic';
+import { loadPublicShortLinks } from '../utils/storage';
 
 interface QrGeneratorPageProps {
   initialLogoDataUrl?: string | null;
@@ -236,6 +242,55 @@ export function QrGeneratorPage({
     }
     onClearInitialPreset?.();
   }, [initialPreset, onClearInitialPreset]);
+
+  // Automatically resolve short URLs (dynamic /r/slug or public short links) when pasted or loaded
+  useEffect(() => {
+    if (payloadType !== 'url') return;
+    const trimmedUrl = fields.url.trim();
+    if (!trimmedUrl || !isLikelyShortUrl(trimmedUrl)) {
+      if (shortenInfo && shortenInfo.shortUrl !== trimmedUrl) {
+        setShortenInfo(null);
+      }
+      return;
+    }
+    if (shortenInfo?.shortUrl === trimmedUrl) return;
+
+    const savedOriginal = findSavedPublicOriginalUrl(trimmedUrl, loadPublicShortLinks());
+    if (savedOriginal) {
+      setShortenInfo({
+        originalUrl: savedOriginal,
+        shortUrl: trimmedUrl,
+        mode: extractDynamicSlug(trimmedUrl) ? 'dynamic' : 'public',
+      });
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/resolve-url?url=${encodeURIComponent(trimmedUrl)}`, {
+          signal: controller.signal,
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (controller.signal.aborted || !data?.ok || !data.destinationUrl) return;
+        const isDynamic = Boolean(extractDynamicSlug(trimmedUrl)) || data.source === 'dynamic';
+        if (data.destinationUrl !== trimmedUrl || isDynamic) {
+          setShortenInfo({
+            originalUrl: data.destinationUrl,
+            shortUrl: trimmedUrl,
+            mode: isDynamic ? 'dynamic' : 'public',
+          });
+        }
+      } catch {
+        // Ignore abort / offline lookup errors
+      }
+    }, 250);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [payloadType, fields.url, shortenInfo]);
 
   const payload = useMemo(() => buildQrPayload(payloadType, fields), [payloadType, fields]);
 
@@ -761,20 +816,25 @@ export function QrGeneratorPage({
                   <p className="text-xs text-amber-600 dark:text-amber-400">{shortenError}</p>
                 )}
                 {shortenInfo && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-                    <span className="truncate max-w-md">
-                      Original: {shortenInfo.originalUrl}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        updateField('url', shortenInfo.originalUrl);
-                        setShortenInfo(null);
-                      }}
-                      className="text-blue-600 dark:text-blue-400 hover:underline shrink-0 cursor-pointer"
-                    >
-                      Restore original
-                    </button>
+                  <div className="rounded-lg border border-blue-500/25 bg-blue-500/5 px-3 py-2 space-y-1 text-[11px]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-medium text-slate-700 dark:text-slate-200 truncate max-w-md" title={shortenInfo.originalUrl}>
+                        Actual destination: <span className="font-mono text-blue-600 dark:text-blue-400">{shortenInfo.originalUrl}</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          updateField('url', shortenInfo.originalUrl);
+                          setShortenInfo(null);
+                        }}
+                        className="text-blue-600 dark:text-blue-400 hover:underline shrink-0 font-medium cursor-pointer"
+                      >
+                        Restore original
+                      </button>
+                    </div>
+                    <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                      The QR code encodes the short link above so scans can redirect to this destination.
+                    </p>
                   </div>
                 )}
               </div>

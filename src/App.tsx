@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
-import { doc, getDoc } from 'firebase/firestore';
 import { Lock, LogOut, Moon, Sun } from 'lucide-react';
 import { TopBar } from './components/TopBar';
 import { HomeDirectoryPage } from './components/HomeDirectoryPage';
@@ -15,13 +14,15 @@ import { OperationsWorkspace } from './components/OperationsWorkspace';
 import { PluginViewerPage } from './components/PluginViewerPage';
 import { AdminAccessGate } from './components/AdminAccessGate';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { auth, db, googleAuthProvider } from './lib/firebase';
+import { auth, googleAuthProvider } from './lib/firebase';
 import {
   buildBuiltinDefaultCards,
   canAccessDirectoryCard,
   filterVisibleDirectoryCards,
+  isSuperAdminIdentity,
   resolveDirectoryAccess,
 } from './plugins/directoryCmsLogic';
+import { syncSignedInGoogleUser } from './services/googleUsersService';
 import {
   loadInitialDirectoryCards,
   saveDirectoryCardsToLocalServer,
@@ -142,6 +143,17 @@ export default function App() {
     [isLocalHost, authUserInfo],
   );
 
+  const isSuperAdmin = useMemo(
+    () =>
+      isSuperAdminIdentity({
+        emailVerified: Boolean(authUserInfo?.emailVerified),
+        email: authUserInfo?.email,
+        firestoreRole: authUserInfo?.firestoreRole,
+        firestoreActive: authUserInfo?.firestoreActive,
+      }),
+    [authUserInfo],
+  );
+
   // Sync dark class on <html>
   useEffect(() => {
     const root = document.documentElement;
@@ -204,14 +216,16 @@ export default function App() {
       let firestoreRole: string | null = null;
       let firestoreActive: boolean | null = null;
       try {
-        const snap = await getDoc(doc(db, 'users', fbUser.uid));
-        if (snap.exists()) {
-          const data = snap.data() as Record<string, unknown>;
-          firestoreRole = typeof data.role === 'string' ? data.role : null;
-          firestoreActive = typeof data.active === 'boolean' ? data.active : null;
-        }
+        const synced = await syncSignedInGoogleUser({
+          uid: fbUser.uid,
+          email: fbUser.email,
+          displayName: fbUser.displayName,
+          emailVerified: fbUser.emailVerified,
+        });
+        firestoreRole = synced.firestoreRole;
+        firestoreActive = synced.firestoreActive;
       } catch {
-        // Fallback to bootstrap email check if offline or user doc uncreated
+        // Fallback to bootstrap email check if offline
       }
 
       if (cancelled) return;
@@ -613,6 +627,10 @@ export default function App() {
               onSaveDirectoryCards={handleSaveDirectoryCards}
               onResetDirectoryCards={handleResetDirectoryCards}
               onOpenDirectoryCard={handleOpenDirectoryCard}
+              authUser={authUserInfo}
+              isSuperAdmin={isSuperAdmin}
+              authBusy={authBusy}
+              onGoogleSignIn={() => void handleGoogleSignIn()}
             />
           ) : (
             <AdminAccessGate
@@ -690,15 +708,34 @@ export default function App() {
                 Settings &amp; Config
               </button>
             ) : authUserInfo ? (
-              <button
-                type="button"
-                onClick={() => void handleGoogleSignOut()}
-                className="inline-flex items-center gap-1 hover:text-rose-500 transition-colors cursor-pointer"
-                title={`Signed in as ${authUserInfo.email || authUserInfo.uid} (${directoryAccess.roleLabel})`}
-              >
-                <LogOut className="w-3 h-3" />
-                <span>{directoryAccess.roleLabel} · Sign Out</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => navigate('settings')}
+                  className={`transition-colors cursor-pointer ${
+                    directoryAccess.roleLabel === 'Rejected'
+                      ? 'text-rose-500 hover:underline'
+                      : 'text-amber-600 dark:text-amber-400 hover:underline'
+                  }`}
+                  title={`Signed in as ${authUserInfo.email || authUserInfo.uid} (${directoryAccess.roleLabel})`}
+                >
+                  {directoryAccess.roleLabel === 'Pending'
+                    ? 'Pending Approval'
+                    : directoryAccess.roleLabel === 'Rejected'
+                      ? 'Access Rejected'
+                      : directoryAccess.roleLabel}
+                </button>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={() => void handleGoogleSignOut()}
+                  className="inline-flex items-center gap-1 hover:text-rose-500 transition-colors cursor-pointer"
+                  title={`Sign out ${authUserInfo.email || authUserInfo.uid}`}
+                >
+                  <LogOut className="w-3 h-3" />
+                  <span>Sign Out</span>
+                </button>
+              </>
             ) : (
               <button
                 type="button"
@@ -713,6 +750,10 @@ export default function App() {
             )}
             {directoryAccess.isAdminAccess && authUserInfo && (
               <>
+                <span aria-hidden="true">·</span>
+                <span className="text-slate-500 dark:text-slate-400">
+                  {isSuperAdmin ? 'Super Admin' : 'Admin'} ({authUserInfo.email})
+                </span>
                 <span aria-hidden="true">·</span>
                 <button
                   type="button"

@@ -10,6 +10,8 @@ import {
   ExternalLink,
   Flashlight,
   FlipHorizontal2,
+  Link2,
+  Loader2,
   Pause,
   Play,
   QrCode,
@@ -23,6 +25,8 @@ import {
 } from 'lucide-react';
 import type { DecodedQrRecord } from '../types/studio';
 import { parseDecodedPayload } from '../utils/qrRenderer';
+import { findSavedPublicOriginalUrl, isLikelyShortUrl } from '../utils/shortUrlLogic';
+import { loadPublicShortLinks } from '../utils/storage';
 
 interface QrReaderPageProps {
   recentScans: DecodedQrRecord[];
@@ -295,6 +299,17 @@ export function QrReaderPage({
   const [decodedText, setDecodedText] = useState<string>('');
   const [decodedSource, setDecodedSource] = useState<DecodedQrRecord['source']>('file');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [resolvingUrl, setResolvingUrl] = useState(false);
+  const [resolvedUrlInfo, setResolvedUrlInfo] = useState<{
+    shortUrl: string;
+    destinationUrl: string;
+    source: 'dynamic' | 'redirect' | 'direct' | 'local-history';
+    slug?: string;
+    active?: boolean;
+    totalClicks?: number;
+    hops?: number;
+    error?: string;
+  } | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -303,11 +318,94 @@ export function QrReaderPage({
   const imageCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const lastDecodedRef = useRef<{ text: string; time: number }>({ text: '', time: 0 });
+  const resolveAbortRef = useRef<AbortController | null>(null);
 
   const parsedPayload = useMemo(
     () => (decodedText ? parseDecodedPayload(decodedText) : null),
     [decodedText]
   );
+
+  const resolveDestinationUrl = useCallback(async (targetUrl: string) => {
+    const clean = targetUrl.trim();
+    if (!clean) return;
+    resolveAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    resolveAbortRef.current = ctrl;
+
+    const localOrig = findSavedPublicOriginalUrl(clean, loadPublicShortLinks());
+    if (localOrig) {
+      setResolvedUrlInfo({
+        shortUrl: clean,
+        destinationUrl: localOrig,
+        source: 'local-history',
+      });
+    } else {
+      setResolvedUrlInfo(null);
+    }
+
+    setResolvingUrl(true);
+    try {
+      const res = await fetch(`/api/resolve-url?url=${encodeURIComponent(clean)}`, {
+        signal: ctrl.signal,
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        destinationUrl?: string;
+        source?: 'dynamic' | 'redirect' | 'direct';
+        slug?: string;
+        active?: boolean;
+        totalClicks?: number;
+        hops?: number;
+        message?: string;
+      } | null;
+      if (ctrl.signal.aborted) return;
+
+      if (res.ok && data?.ok && data.destinationUrl) {
+        setResolvedUrlInfo({
+          shortUrl: clean,
+          destinationUrl: data.destinationUrl,
+          source: data.source || 'redirect',
+          slug: data.slug,
+          active: data.active,
+          totalClicks: data.totalClicks,
+          hops: data.hops,
+        });
+      } else if (!localOrig) {
+        setResolvedUrlInfo({
+          shortUrl: clean,
+          destinationUrl: clean,
+          source: 'direct',
+          error: data?.message || 'Could not resolve destination URL.',
+        });
+      }
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') return;
+      if (!localOrig) {
+        setResolvedUrlInfo({
+          shortUrl: clean,
+          destinationUrl: clean,
+          source: 'direct',
+          error: 'Could not reach server to resolve destination URL.',
+        });
+      }
+    } finally {
+      if (!ctrl.signal.aborted) {
+        setResolvingUrl(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    resolveAbortRef.current?.abort();
+    setResolvedUrlInfo(null);
+    setResolvingUrl(false);
+    if (parsedPayload?.kind === 'url' && isLikelyShortUrl(decodedText)) {
+      void resolveDestinationUrl(decodedText);
+    }
+    return () => {
+      resolveAbortRef.current?.abort();
+    };
+  }, [decodedText, parsedPayload?.kind, resolveDestinationUrl]);
 
   const recordDecoded = useCallback(
     (text: string, source: DecodedQrRecord['source']) => {
@@ -1241,6 +1339,96 @@ export function QrReaderPage({
                   ))}
                 </div>
 
+                {/* Resolved Actual Destination URL (for shortened /r/slug & external shorteners) */}
+                {parsedPayload.kind === 'url' && (resolvingUrl || resolvedUrlInfo) && (
+                  <div className="rounded-lg border border-blue-500/30 bg-blue-500/5 dark:bg-blue-950/20 p-3.5 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-wide text-blue-700 dark:text-blue-300 inline-flex items-center gap-1.5">
+                        {resolvingUrl ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Link2 className="w-3.5 h-3.5" />
+                        )}
+                        Actual Destination URL
+                      </span>
+                      {resolvedUrlInfo && !resolvedUrlInfo.error && (
+                        <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-blue-500/10 text-blue-700 dark:text-blue-300">
+                          {resolvedUrlInfo.source === 'dynamic'
+                            ? `Dynamic /r/${resolvedUrlInfo.slug}${
+                                resolvedUrlInfo.active === false ? ' · PAUSED' : ''
+                              }${
+                                typeof resolvedUrlInfo.totalClicks === 'number'
+                                  ? ` · ${resolvedUrlInfo.totalClicks} clicks`
+                                  : ''
+                              }`
+                            : resolvedUrlInfo.source === 'local-history'
+                              ? 'Saved Short Link History'
+                              : resolvedUrlInfo.source === 'redirect'
+                                ? `Redirected (${resolvedUrlInfo.hops || 1} hop${
+                                    (resolvedUrlInfo.hops || 1) > 1 ? 's' : ''
+                                  })`
+                                : 'Direct URL (no redirect)'}
+                        </span>
+                      )}
+                    </div>
+
+                    {resolvingUrl && !resolvedUrlInfo && (
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Checking where this link points without counting a visit…
+                      </p>
+                    )}
+
+                    {resolvedUrlInfo?.error && (
+                      <p className="text-xs text-amber-600 dark:text-amber-400">
+                        {resolvedUrlInfo.error}
+                      </p>
+                    )}
+
+                    {resolvedUrlInfo && !resolvedUrlInfo.error && (
+                      <div className="space-y-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <p className="text-xs font-mono text-slate-900 dark:text-slate-100 break-all">
+                            {resolvedUrlInfo.destinationUrl}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => copyValue('dest', resolvedUrlInfo.destinationUrl)}
+                            aria-label="Copy Actual Destination URL"
+                            className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-800 shrink-0 cursor-pointer"
+                          >
+                            {copiedKey === 'dest' ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-500" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+
+                        {resolvedUrlInfo.destinationUrl !== decodedText && (
+                          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                            <a
+                              href={resolvedUrlInfo.destinationUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-2.5 py-1 text-[11px] font-medium rounded-md bg-blue-600 hover:bg-blue-700 text-white inline-flex items-center gap-1"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              Open Destination
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => onEditInGenerator(resolvedUrlInfo.destinationUrl)}
+                              className="px-2.5 py-1 text-[11px] font-medium rounded-md border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                            >
+                              Edit Destination in Generator
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {/* Raw Payload Box */}
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
@@ -1270,15 +1458,30 @@ export function QrReaderPage({
                   </button>
 
                   {parsedPayload.kind === 'url' && (
-                    <a
-                      href={decodedText}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950 inline-flex items-center gap-1.5"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      Open Link
-                    </a>
+                    <>
+                      <a
+                        href={decodedText}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950 inline-flex items-center gap-1.5"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        Open Link
+                      </a>
+                      <button
+                        type="button"
+                        disabled={resolvingUrl}
+                        onClick={() => void resolveDestinationUrl(decodedText)}
+                        className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                      >
+                        {resolvingUrl ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Link2 className="w-3.5 h-3.5" />
+                        )}
+                        Check Destination
+                      </button>
+                    </>
                   )}
 
                   {parsedPayload.kind === 'vcard' && (

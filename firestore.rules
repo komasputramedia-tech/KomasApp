@@ -433,19 +433,29 @@ service cloud.firestore {
             && incoming().lastLogin == request.time
             && (request.auth.token.email == null || incoming().email == request.auth.token.email)
           )
-          // Admin role/status management (cannot edit self or escalate/demote superadmin unless superadmin)
+          // Admin / Super Admin role and approval management
           || (
             canManageUsers()
             && !isOwner(userId)
+            && existing().email != 'komasputramedia@gmail.com'
             && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'active', 'name'])
-            && (existing().role != 'superadmin' || isSuperAdmin())
-            && (incoming().role != 'superadmin' || isSuperAdmin())
+            && (
+              isSuperAdmin()
+              || (
+                !(existing().role in ['superadmin', 'admin'])
+                && !(incoming().role in ['superadmin', 'admin'])
+              )
+            )
           )
         );
       allow delete: if canManageUsers()
         && isValidId(userId)
         && !isOwner(userId)
-        && (existing().role != 'superadmin' || isSuperAdmin());
+        && existing().email != 'komasputramedia@gmail.com'
+        && (
+          isSuperAdmin()
+          || !(existing().role in ['superadmin', 'admin'])
+        );
     }
 
     // Workspace Settings

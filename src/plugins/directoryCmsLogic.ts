@@ -117,12 +117,26 @@ export interface DirectoryAccessInput {
 export interface DirectoryAccessState {
   isStaffAccess: boolean;
   isAdminAccess: boolean;
-  roleLabel: 'Public' | 'Pending' | 'Staff' | 'Admin' | 'Local PC';
+  roleLabel: 'Public' | 'Pending' | 'Rejected' | 'Staff' | 'Admin' | 'Local PC';
 }
 
 const DEFAULT_BOOTSTRAP_ADMIN = 'komasputramedia@gmail.com';
 const ADMIN_ROLES = new Set(['superadmin', 'admin']);
 const STAFF_ROLES = new Set(['superadmin', 'admin', 'manager', 'staff', 'viewer']);
+
+export function isSuperAdminIdentity(input: {
+  emailVerified?: boolean;
+  email?: string | null;
+  bootstrapAdminEmail?: string;
+  firestoreRole?: string | null;
+  firestoreActive?: boolean | null;
+}): boolean {
+  if (!input.emailVerified) return false;
+  const bootstrapEmail = (input.bootstrapAdminEmail || DEFAULT_BOOTSTRAP_ADMIN).toLowerCase();
+  const normalizedEmail = (input.email || '').trim().toLowerCase();
+  if (normalizedEmail && normalizedEmail === bootstrapEmail) return true;
+  return input.firestoreActive !== false && (input.firestoreRole || '').trim().toLowerCase() === 'superadmin';
+}
 
 export function resolveDirectoryAccess(
   input: DirectoryAccessInput,
@@ -137,6 +151,9 @@ export function resolveDirectoryAccess(
 
     if (isBootstrap || (active && ADMIN_ROLES.has(role))) {
       return { isStaffAccess: true, isAdminAccess: true, roleLabel: 'Admin' };
+    }
+    if (input.firestoreActive === false) {
+      return { isStaffAccess: false, isAdminAccess: false, roleLabel: 'Rejected' };
     }
     if (input.firestoreActive === true && STAFF_ROLES.has(role)) {
       return { isStaffAccess: true, isAdminAccess: false, roleLabel: 'Staff' };

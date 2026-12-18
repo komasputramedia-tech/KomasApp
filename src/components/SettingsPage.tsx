@@ -37,6 +37,7 @@ import {
 } from '../utils/pcLauncherFiles';
 import type { DirectoryCardConfig } from '../plugins/types';
 import { DirectoryCmsSection } from './DirectoryCmsSection';
+import { UserManagementSection } from './UserManagementSection';
 
 interface SettingsPageProps {
   branding: StudioBranding;
@@ -55,6 +56,16 @@ interface SettingsPageProps {
   onSaveDirectoryCards: (next: DirectoryCardConfig[]) => Promise<void>;
   onResetDirectoryCards: () => Promise<void>;
   onOpenDirectoryCard: (card: DirectoryCardConfig) => void;
+  authUser?: {
+    uid: string;
+    email: string | null;
+    emailVerified: boolean;
+    firestoreRole: string | null;
+    firestoreActive: boolean | null;
+  } | null;
+  isSuperAdmin?: boolean;
+  authBusy?: boolean;
+  onGoogleSignIn?: () => void;
 }
 
 export function SettingsPage({
@@ -74,6 +85,10 @@ export function SettingsPage({
   onSaveDirectoryCards,
   onResetDirectoryCards,
   onOpenDirectoryCard,
+  authUser = null,
+  isSuperAdmin = false,
+  authBusy = false,
+  onGoogleSignIn = () => {},
 }: SettingsPageProps) {
   const [endpoints, setEndpoints] = useState<AiEndpointInfo[]>([]);
   const [dynamicLinks, setDynamicLinks] = useState<DynamicShortLinkRecord[]>([]);
@@ -411,6 +426,14 @@ npm.cmd run dev`;
           </button>
         </div>
       </div>
+
+      {/* Google Accounts, Admin Roles & Approvals */}
+      <UserManagementSection
+        authUser={authUser}
+        isSuperAdmin={isSuperAdmin}
+        authBusy={authBusy}
+        onGoogleSignIn={onGoogleSignIn}
+      />
 
       {/* 00. Main Directory CMS & Plug-and-Play Plugins */}
       <DirectoryCmsSection

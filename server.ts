@@ -7,6 +7,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { promisify } from 'util';
 import { GoogleGenAI, ThinkingLevel, Type, type Schema } from '@google/genai';
+import { extractDynamicSlug, isPrivateOrLocalHost } from './src/utils/shortUrlLogic.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -1527,6 +1528,128 @@ async function startServer() {
 
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.redirect(302, link.targetUrl);
+  });
+
+  app.get('/api/resolve-url', async (req: Request, res: Response) => {
+    const rawUrl = typeof req.query?.url === 'string' ? req.query.url.trim() : '';
+    if (!rawUrl || rawUrl.length > 2048) {
+      res.status(400).json({ ok: false, error: 'INVALID_URL', message: 'Provide a valid http(s) URL.' });
+      return;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      res.status(400).json({ ok: false, error: 'INVALID_URL', message: 'Invalid URL format.' });
+      return;
+    }
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      res.status(400).json({ ok: false, error: 'UNSUPPORTED_PROTOCOL', message: 'Only http:// and https:// URLs are supported.' });
+      return;
+    }
+
+    const dynamicSlug = extractDynamicSlug(parsed.toString());
+    if (dynamicSlug) {
+      const links = readShortLinks();
+      const match = links.find((l) => l.slug.toLowerCase() === dynamicSlug.toLowerCase());
+      if (match) {
+        res.json({
+          ok: true,
+          shortUrl: parsed.toString(),
+          destinationUrl: match.targetUrl,
+          source: 'dynamic',
+          slug: match.slug,
+          active: match.active,
+          totalClicks: match.totalClicks || 0,
+        });
+        return;
+      }
+      if (isPrivateOrLocalHost(parsed.hostname) || parsed.host === req.get('host')) {
+        res.status(404).json({
+          ok: false,
+          error: 'NOT_FOUND',
+          message: `Dynamic short link "/r/${dynamicSlug}" was not found on this server.`,
+        });
+        return;
+      }
+    }
+
+    if (isPrivateOrLocalHost(parsed.hostname)) {
+      res.status(400).json({
+        ok: false,
+        error: 'PRIVATE_HOST_BLOCKED',
+        message: 'Cannot resolve external redirects to local or private network addresses.',
+      });
+      return;
+    }
+
+    let currentUrl = parsed.toString();
+    let hops = 0;
+    const maxHops = 6;
+
+    try {
+      while (hops < maxHops) {
+        const currentParsed = new URL(currentUrl);
+        if (
+          (currentParsed.protocol !== 'http:' && currentParsed.protocol !== 'https:') ||
+          isPrivateOrLocalHost(currentParsed.hostname)
+        ) {
+          res.status(400).json({
+            ok: false,
+            error: 'PRIVATE_HOST_BLOCKED',
+            message: 'Redirect destination points to an unsupported or private address.',
+          });
+          return;
+        }
+
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 5000);
+        let upstream: globalThis.Response;
+        try {
+          upstream = await fetch(currentUrl, {
+            method: 'HEAD',
+            redirect: 'manual',
+            signal: ctrl.signal,
+            headers: { 'User-Agent': 'KomasKromaStudio-LinkInspector/1.0' },
+          });
+          if (upstream.status === 405 || upstream.status === 403 || upstream.status === 501) {
+            upstream = await fetch(currentUrl, {
+              method: 'GET',
+              redirect: 'manual',
+              signal: ctrl.signal,
+              headers: { 'User-Agent': 'KomasKromaStudio-LinkInspector/1.0' },
+            });
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+
+        if (upstream.status >= 300 && upstream.status < 400) {
+          const loc = upstream.headers.get('location');
+          if (!loc) break;
+          currentUrl = new URL(loc, currentUrl).toString();
+          hops += 1;
+          continue;
+        }
+        break;
+      }
+
+      res.json({
+        ok: true,
+        shortUrl: parsed.toString(),
+        destinationUrl: currentUrl,
+        source: hops > 0 ? 'redirect' : 'direct',
+        hops,
+      });
+    } catch {
+      res.status(502).json({
+        ok: false,
+        error: 'RESOLVE_FAILED',
+        message: 'Could not reach the short link host to inspect its destination.',
+      });
+    }
   });
 
   // ------------------------------------------------------------

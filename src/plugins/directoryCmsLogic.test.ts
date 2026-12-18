@@ -5,6 +5,7 @@ import {
   buildPluginRecordDocId,
   canAccessDirectoryCard,
   filterVisibleDirectoryCards,
+  isSuperAdminIdentity,
   mergeDirectoryCards,
   reorderDirectoryCards,
   resolveDirectoryAccess,
@@ -181,7 +182,7 @@ test('resolveDirectoryAccess gates settings/admin vs staff vs public visitors', 
     firestoreRole: 'admin',
     firestoreActive: false,
   });
-  assert.deepEqual(disabledAdmin, { isStaffAccess: false, isAdminAccess: false, roleLabel: 'Pending' });
+  assert.deepEqual(disabledAdmin, { isStaffAccess: false, isAdminAccess: false, roleLabel: 'Rejected' });
 
   const bootstrapAdmin = resolveDirectoryAccess({
     isLocalHost: false,
@@ -190,6 +191,9 @@ test('resolveDirectoryAccess gates settings/admin vs staff vs public visitors', 
     firestoreRole: null,
   });
   assert.deepEqual(bootstrapAdmin, { isStaffAccess: true, isAdminAccess: true, roleLabel: 'Admin' });
+  assert.equal(isSuperAdminIdentity({ emailVerified: true, email: 'komasputramedia@gmail.com' }), true);
+  assert.equal(isSuperAdminIdentity({ emailVerified: true, email: 'other@example.com', firestoreRole: 'admin', firestoreActive: true }), false);
+  assert.equal(isSuperAdminIdentity({ emailVerified: true, email: 'promoted@example.com', firestoreRole: 'superadmin', firestoreActive: true }), true);
 
   const localPc = resolveDirectoryAccess({
     isLocalHost: true,

@@ -48,13 +48,23 @@ export function AdminAccessGate({
         </div>
 
         {signedInEmail && (
-          <div className="p-4 rounded-xl border border-amber-500/30 bg-amber-50/70 dark:bg-amber-950/25 text-xs text-amber-900 dark:text-amber-200 space-y-1">
+          <div
+            className={`p-4 rounded-xl border text-xs space-y-1 ${
+              roleLabel === 'Rejected'
+                ? 'border-rose-500/35 bg-rose-50/80 dark:bg-rose-950/25 text-rose-900 dark:text-rose-200'
+                : 'border-amber-500/30 bg-amber-50/70 dark:bg-amber-950/25 text-amber-900 dark:text-amber-200'
+            }`}
+          >
             <p>
               Signed in as <strong className="font-mono">{signedInEmail}</strong>
               {roleLabel ? ` (${roleLabel})` : ''}.
             </p>
             <p>
-              This account does not have Administrator permission. Sign in with an authorized Admin Google account to access Settings &amp; Config.
+              {roleLabel === 'Rejected'
+                ? 'This Google account has been rejected or disabled by an administrator. Contact the Super Admin or sign in with another Google account.'
+                : roleLabel === 'Pending'
+                  ? 'Your Google account is registered and awaiting Super Admin approval in Settings. Once approved, refresh or sign in again to access assigned tools.'
+                  : 'This account does not have Administrator permission. Sign in with an authorized Admin Google account to access Settings & Config.'}
             </p>
           </div>
         )}
